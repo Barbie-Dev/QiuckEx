@@ -33,6 +33,7 @@ export interface EnvironmentContextValue {
   isFetchingMetadata: boolean;
   processMetadata: (data: BackendMetadata) => void;
 }
+import { resetNetworkScopedState } from '../services/network-switch-guard';
 
 const EnvironmentContext = createContext<EnvironmentContextValue | undefined>(
   undefined,
@@ -88,12 +89,13 @@ export function EnvironmentProvider({ children }: { children: React.ReactNode })
 
   const switchEnvironment = useCallback(
     async (id: EnvironmentId) => {
+      if (id !== currentId) await resetNetworkScopedState();
       setCurrentId(id);
       setMetadata(null);
       setCompatibility(null);
       await saveEnvironment(id);
     },
-    [],
+    [currentId],
   );
 
   const resetToDefault = useCallback(async () => {

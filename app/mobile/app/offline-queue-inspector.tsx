@@ -1,3 +1,4 @@
+import { guardDebugScreen } from '../services/network-switch-guard';
 import React, { useEffect, useState } from "react";
 import {
   ActivityIndicator,
@@ -23,7 +24,7 @@ import {
   type QueuedAction,
 } from "../services/offline-queue";
 
-export default function OfflineQueueInspectorScreen() {
+function OfflineQueueInspectorScreen() {
   const { theme } = useTheme();
   const { isConnected } = useNetworkStatus();
   const router = useRouter();
@@ -556,3 +557,5 @@ const styles = StyleSheet.create({
     fontWeight: "600",
   },
 });
+
+export default guardDebugScreen(OfflineQueueInspectorScreen);
