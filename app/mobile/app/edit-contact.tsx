@@ -2,7 +2,8 @@ import React, { useEffect, useState } from "react";
 import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, ScrollView } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useLocalSearchParams, useRouter } from "expo-router";
-import { getContacts, isValidContactAddress, updateContact } from "../services/contacts";
+import { getContacts, updateContact } from "../services/contacts";
+import { checkContactAddress } from "../services/contact-validation";
 import { Contact } from "../types/contact";
 import { TagSelector, ContactTag } from "../components/TagSelector";
 import { useTheme } from "../src/theme/ThemeContext";
@@ -49,8 +50,9 @@ export default function EditContactScreen() {
       return;
     }
 
-    if (!isValidContactAddress(address)) {
-      Alert.alert("Error", "Please enter a valid Stellar wallet address");
+    const check = checkContactAddress(address);
+    if (!check.ok) {
+      Alert.alert(check.code === "SECRET_KEY" ? "Security warning" : "Error", check.message);
       return;
     }
     
