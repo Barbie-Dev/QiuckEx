@@ -39,6 +39,7 @@ import {
 // ── Theme System v2 ──────────────────────────────────────────────────────────
 import { QuickExThemeProvider, useTheme } from "../src/theme/ThemeContext";
 import { invalidateOldCache } from "../services/cache";
+import { runStorageMigrations } from "../services/storage-migrations";
 
 function useDeepLinkHandler(
   onRoute: (route: DeepLinkRoute) => void,
@@ -96,9 +97,16 @@ function DevPoller() {
 }
 
 export default function RootLayout() {
+  const [storageReady, setStorageReady] = useState(false);
+  useEffect(() => {
+    void runStorageMigrations().finally(() => setStorageReady(true));
+  }, []);
+
   useEffect(() => {
     void invalidateOldCache();
   }, []);
+
+  if (!storageReady) return null;
 
   return (
     <QuickExThemeProvider>
