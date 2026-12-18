@@ -4,6 +4,7 @@ import { useLocalSearchParams } from "expo-router";
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { useTheme } from "../../src/theme/ThemeContext";
+import { EscrowStatePanel } from "../../components/escrow/EscrowStatePanel";
 import { fetchEscrowSummary, type EscrowSummary } from "../../services/escrow";
 
 export default function EscrowDetailScreen() {
@@ -63,6 +64,7 @@ export default function EscrowDetailScreen() {
                 <Text style={[styles.label, { color: theme.textSecondary }]}>Status</Text>
                 <Text style={[styles.statusValue, { color: theme.textPrimary }]}>{status}</Text>
               </View>
+              <EscrowStatePanel escrow={escrow} />
               <DetailRow label="Amount" value={`${escrow.amount} ${escrow.assetCode}`} theme={theme} />
               <DetailRow label="Depositor" value={escrow.depositor} theme={theme} />
               <DetailRow label="Beneficiary" value={escrow.beneficiary} theme={theme} />
