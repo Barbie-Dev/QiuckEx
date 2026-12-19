@@ -5,7 +5,8 @@ import { detectWallets, type WalletId } from "@/lib/wallet/detectWallets";
 import {
   WalletUserDeniedError,
   connectWallet,
-  fetchUnsignedXdr,
+  composeTransaction,
+  newIdempotencyKey,
   signXdr,
   submitSignedXdr,
 } from "@/lib/wallet/walletSigning";
@@ -51,7 +52,11 @@ export function WalletSigningFlow({ composeParams = {}, onComplete }: WalletSign
 
       setStep("composing");
       setAnnouncement(`Connected to ${walletName}. Preparing transaction...`);
-      const xdr = await fetchUnsignedXdr({ ...composeParams, publicKey });
+      const idempotencyKey = newIdempotencyKey();
+      const { unsignedXdr: xdr } = await composeTransaction(
+        { ...composeParams, publicKey } as Parameters<typeof composeTransaction>[0],
+        idempotencyKey,
+      );
 
       setStep("signing");
       setAnnouncement(`Waiting for transaction signature in your ${walletName} wallet...`);
@@ -59,7 +64,7 @@ export function WalletSigningFlow({ composeParams = {}, onComplete }: WalletSign
 
       setStep("submitting");
       setAnnouncement("Signature received. Submitting transaction to the Stellar network...");
-      const result = await submitSignedXdr(signedXdr);
+      const result = await submitSignedXdr(signedXdr, idempotencyKey);
 
       setStep("done");
       setAnnouncement("Transaction successfully submitted and confirmed on the Stellar network.");

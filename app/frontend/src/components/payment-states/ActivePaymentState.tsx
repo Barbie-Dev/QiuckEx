@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { SigningSummary } from "@/components/SigningSummary";
 import { SimulationCostDisclosure } from "@/components/payment-states/SimulationCostDisclosure";
 import {
@@ -8,6 +8,18 @@ import {
   isFeeReserveReviewStale,
   type PaymentSimulation,
 } from "@/lib/payment/simulationDisclosure";
+import { detectWallets, type WalletId } from "@/lib/wallet/detectWallets";
+import {
+  QuickexApiError,
+  WalletUserDeniedError,
+  composeTransaction,
+  connectWallet,
+  getPaymentContractConfig,
+  newIdempotencyKey,
+  submitSignedXdr,
+  signXdr,
+  type ComposeResult,
+} from "@/lib/wallet/walletSigning";
 import {
   CheckCircle2,
   Loader2,
@@ -54,6 +66,35 @@ interface ActivePaymentStateProps {
 type TransactionStep = "idle" | "simulate" | "sign" | "submit" | "completed";
 type StepStatus = "pending" | "processing" | "success" | "error";
 type SimulatorOutcome = "success" | "fail_simulate" | "fail_sign" | "fail_submit";
+type PipelineStage = "simulate" | "sign" | "submit";
+type PipelineErrorType = "contract" | "rejection" | "network" | "wallet";
+
+interface ComposedTransaction {
+  walletId: WalletId;
+  unsignedXdr: string;
+  idempotencyKey: string;
+}
+
+interface SignedTransaction {
+  signedXdr: string;
+  idempotencyKey: string;
+}
+
+/** Fee figures come from the live compose simulation; compose does not return a reserve. */
+function toLiveSimulation(composed: ComposeResult): PaymentSimulation {
+  return {
+    source: "Backend simulation (transactions/compose)",
+    feeEstimate: composed.feeEstimate ?? null,
+  };
+}
+
+function buildPaymentParams(status: PaymentLinkStatus) {
+  return [
+    { type: "Address", value: status.destinationPublicKey },
+    { type: "String", value: status.asset },
+    { type: "String", value: status.amount },
+  ];
+}
 
 export function ActivePaymentState({
   status,
@@ -72,9 +113,14 @@ export function ActivePaymentState({
   const [signStatus, setSignStatus] = useState<StepStatus>("pending");
   const [submitStatus, setSubmitStatus] = useState<StepStatus>("pending");
 
-  const [errorType, setErrorType] = useState<"contract" | "rejection" | "network" | null>(null);
+  const [errorType, setErrorType] = useState<PipelineErrorType | null>(null);
+  const [retryStage, setRetryStage] = useState<PipelineStage | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [signedPayload, setSignedPayload] = useState<string | null>(null);
+  // Composed and signed payloads stay in refs: they are never rendered or logged.
+  const composedRef = useRef<ComposedTransaction | null>(null);
+  const signedRef = useRef<SignedTransaction | null>(null);
+  // Live simulation from the most recent compose; takes precedence over the prop.
+  const [liveSimulation, setLiveSimulation] = useState<PaymentSimulation | null>(null);
   const [logs, setLogs] = useState<string[]>([]);
 
   // Dev Simulator Settings
@@ -112,9 +158,125 @@ export function ActivePaymentState({
     setLogs((prev) => [...prev, `[${time}] ${message}`]);
   };
 
-  const runPipeline = async (startStep: "simulate" | "sign" | "submit") => {
+  const effectiveSimulation = liveSimulation ?? simulation;
+
+  const setStageStatus = (stage: PipelineStage, status: StepStatus) => {
+    if (stage === "simulate") setSimulateStatus(status);
+    else if (stage === "sign") setSignStatus(status);
+    else setSubmitStatus(status);
+  };
+
+  const failStage = (args: {
+    stage: PipelineStage;
+    retry: PipelineStage;
+    type: PipelineErrorType;
+    message: string;
+    alert: string;
+    log: string;
+  }) => {
+    setStageStatus(args.stage, "error");
+    setErrorType(args.type);
+    setErrorMessage(args.message);
+    setRetryStage(args.retry);
+    setAlertAnnouncement(args.alert);
+    addLog(args.log);
+  };
+
+  const applyStageError = (err: unknown, stage: PipelineStage) => {
+    if (err instanceof WalletUserDeniedError) {
+      failStage({
+        stage: "sign",
+        retry: "sign",
+        type: "rejection",
+        message: "User Rejection: Signature request denied. The transaction was rejected in your wallet.",
+        alert: "Signature request denied in wallet. No funds were transferred.",
+        log: "ERROR: User rejected signature request in wallet extension.",
+      });
+      return;
+    }
+
+    const message = err instanceof Error ? err.message : "Unexpected error.";
+
+    if (err instanceof QuickexApiError && err.code === "TRANSACTION_EXPIRED") {
+      failStage({
+        stage,
+        retry: "simulate",
+        type: "contract",
+        message: "Transaction expired before it was submitted. Nothing was broadcast. Retry to compose a fresh transaction.",
+        alert: "Transaction expired. Retry to compose a fresh transaction.",
+        log: "ERROR: TRANSACTION_EXPIRED. A new transaction must be composed.",
+      });
+      return;
+    }
+
+    if (/not installed|unsupported wallet/i.test(message)) {
+      failStage({
+        stage,
+        retry: stage,
+        type: "wallet",
+        message: `Wallet unavailable: ${message} Install or unlock your wallet, then try again.`,
+        alert: "Stellar wallet unavailable.",
+        log: "ERROR: WALLET_UNSUPPORTED.",
+      });
+      return;
+    }
+
+    if (stage === "simulate") {
+      const isNetwork =
+        err instanceof TypeError ||
+        (err instanceof QuickexApiError && (err.code === "HORIZON_UNAVAILABLE" || err.status >= 500));
+      failStage({
+        stage,
+        retry: "simulate",
+        type: isNetwork ? "network" : "contract",
+        message: isNetwork
+          ? "Network Error: the QuickEx API could not be reached while composing the transaction. Retry to compose again."
+          : `Contract Error: ${message}`,
+        alert: isNetwork ? "Network error while composing the transaction." : "Transaction simulation failed.",
+        log: `ERROR: ${message}`,
+      });
+      return;
+    }
+
+    if (stage === "sign") {
+      failStage({
+        stage,
+        retry: "sign",
+        type: "rejection",
+        message: `Wallet signing failed: ${message}`,
+        alert: "Wallet signing failed.",
+        log: `ERROR: ${message}`,
+      });
+      return;
+    }
+
+    // Submit stage. A 4xx from the API means the signed payload was refused, so it
+    // must be recomposed. Anything else is a transient broadcast failure.
+    if (err instanceof QuickexApiError && err.status >= 400 && err.status < 500 && err.status !== 429) {
+      failStage({
+        stage,
+        retry: "simulate",
+        type: "contract",
+        message: `Contract Error: the network rejected the signed transaction (${message}). Retry to compose a fresh transaction.`,
+        alert: "Transaction rejected. Retry to compose a fresh transaction.",
+        log: `ERROR: ${message}`,
+      });
+      return;
+    }
+    failStage({
+      stage,
+      retry: "submit",
+      type: "network",
+      message: `Network Error: broadcast failed (${message}). You can safely retry without resigning.`,
+      alert: "Network error during broadcast. Signed transaction is kept and safe to retry without re-signing.",
+      log: "SAFE TO RETRY: the signed transaction is kept. Retrying will not re-sign or duplicate the payment.",
+    });
+  };
+
+  const runPipeline = async (startStep: PipelineStage): Promise<void> => {
     setErrorType(null);
     setErrorMessage(null);
+    setRetryStage(null);
     setAlertAnnouncement("");
     onPaymentInitiated();
 
@@ -124,85 +286,167 @@ export function ActivePaymentState({
       setSignStatus("pending");
       setSubmitStatus("pending");
       setLogs([]);
-      setAnnouncement("Starting payment pipeline. Validating and simulating transaction...");
+      composedRef.current = null;
+      signedRef.current = null;
+      setAnnouncement("Starting payment pipeline. Composing transaction...");
       addLog("Starting transaction pipeline execution...");
-      addLog("Validating recipient public key and destination address...");
-
-      await new Promise((r) => setTimeout(r, 1500));
 
       if (simulatorOutcome === "fail_simulate") {
-        setSimulateStatus("error");
-        setErrorType("contract");
-        const err = "Contract Error: Transaction simulation failed. The smart contract returned an error (e.g. insufficient funds, expired path, or invalid preconditions).";
-        setErrorMessage(err);
-        setAlertAnnouncement("Transaction simulation failed: insufficient funds or invalid preconditions.");
-        addLog("ERROR: Transaction simulation failed (op_underfunded). Recipient balance is insufficient or swap path is invalid.");
+        failStage({
+          stage: "simulate",
+          retry: "simulate",
+          type: "contract",
+          message: "Contract Error: Transaction simulation failed. The smart contract returned an error (e.g. insufficient funds, expired path, or invalid preconditions).",
+          alert: "Transaction simulation failed: insufficient funds or invalid preconditions.",
+          log: "ERROR: Transaction simulation failed (op_underfunded). Recipient balance is insufficient or swap path is invalid.",
+        });
         return;
       }
 
-      setSimulateStatus("success");
-      setAnnouncement("Simulation successful. Requesting signature in your Stellar wallet...");
-      addLog("Simulation successful: gas limit checked, swap path verified.");
-      startStep = "sign";
+      const wallet = detectWallets().find((w) => w.available);
+      if (!wallet) {
+        failStage({
+          stage: "simulate",
+          retry: "simulate",
+          type: "wallet",
+          message: "No supported Stellar wallet was detected. Install or unlock Freighter, Lobstr or xBull, then try again.",
+          alert: "No supported Stellar wallet detected.",
+          log: "ERROR: WALLET_UNSUPPORTED. No supported wallet extension was found.",
+        });
+        return;
+      }
+
+      const contract = getPaymentContractConfig();
+      if (!contract) {
+        failStage({
+          stage: "simulate",
+          retry: "simulate",
+          type: "contract",
+          message: "Payment contract is not configured for this deployment. Set NEXT_PUBLIC_QUICKEX_CONTRACT_ID and NEXT_PUBLIC_QUICKEX_PAYMENT_METHOD.",
+          alert: "Payment contract is not configured.",
+          log: "ERROR: payment contract configuration is missing.",
+        });
+        return;
+      }
+
+      try {
+        addLog(`Connecting to ${wallet.name} wallet...`);
+        const publicKey = await connectWallet(wallet.id);
+
+        addLog("Composing unsigned transaction and fetching live simulation...");
+        const idempotencyKey = newIdempotencyKey();
+        const composed = await composeTransaction(
+          {
+            publicKey,
+            contractId: contract.contractId,
+            method: contract.method,
+            params: buildPaymentParams(status),
+            memo: status.memo ? { type: "text", value: status.memo } : null,
+          },
+          idempotencyKey,
+        );
+
+        const live = toLiveSimulation(composed);
+        setLiveSimulation(live);
+
+        // Fees changed since the user reviewed them: go back to the review before signing.
+        if (reviewedSimulationIdentity !== null && getSimulationIdentity(live) !== reviewedSimulationIdentity) {
+          setSimulateStatus("pending");
+          setTxStep("idle");
+          setShowPreview(true);
+          setAlertAnnouncement("The transaction simulation changed. Refresh the review before signing.");
+          return;
+        }
+
+        composedRef.current = { walletId: wallet.id, unsignedXdr: composed.unsignedXdr, idempotencyKey };
+        setSimulateStatus("success");
+        setAnnouncement("Simulation successful. Requesting signature in your Stellar wallet...");
+        addLog(`Simulation successful. Network fee: ${composed.feeEstimate?.totalFeeXLM ?? "not reported"} XLM.`);
+        startStep = "sign";
+      } catch (err) {
+        applyStageError(err, "simulate");
+        return;
+      }
     }
 
     if (startStep === "sign") {
+      const composed = composedRef.current;
+      if (!composed) {
+        return runPipeline("simulate");
+      }
+
       setTxStep("sign");
       setSignStatus("processing");
-      setAnnouncement("Requesting transaction signature from Stellar wallet (Freighter/Lobstr)...");
-      addLog("Requesting transaction signature from Stellar wallet (Freighter/Lobstr)...");
-
-      await new Promise((r) => setTimeout(r, 2000));
+      setAnnouncement("Requesting transaction signature from Stellar wallet...");
+      addLog("Requesting transaction signature from Stellar wallet...");
 
       if (simulatorOutcome === "fail_sign") {
-        setSignStatus("error");
-        setErrorType("rejection");
-        const err = "User Rejection: Signature request denied. The transaction was rejected in your wallet.";
-        setErrorMessage(err);
-        setAlertAnnouncement("Signature request denied in wallet. No funds were transferred.");
-        addLog("ERROR: User rejected signature request in wallet extension.");
+        failStage({
+          stage: "sign",
+          retry: "sign",
+          type: "rejection",
+          message: "User Rejection: Signature request denied. The transaction was rejected in your wallet.",
+          alert: "Signature request denied in wallet. No funds were transferred.",
+          log: "ERROR: User rejected signature request in wallet extension.",
+        });
         return;
       }
 
-      // Simulate generating signed payload (XDR)
-      const mockXdr = "AAAAA" + Math.random().toString(36).substring(7).toUpperCase() + "xdrSignedPayload314159265358979323846264";
-      setSignedPayload(mockXdr);
+      try {
+        const signedXdr = await signXdr(composed.walletId, composed.unsignedXdr);
+        signedRef.current = { signedXdr, idempotencyKey: composed.idempotencyKey };
+      } catch (err) {
+        applyStageError(err, "sign");
+        return;
+      }
+
       setSignStatus("success");
       setAnnouncement("Transaction signed successfully. Broadcasting to the network...");
-      addLog(`Transaction signed. Signed XDR envelope generated (${mockXdr.substring(0, 16)}...).`);
+      addLog("Transaction signed by wallet.");
       startStep = "submit";
     }
 
     if (startStep === "submit") {
+      const signed = signedRef.current;
+      if (!signed) {
+        return runPipeline("sign");
+      }
+
       setTxStep("submit");
       setSubmitStatus("processing");
       setAnnouncement("Broadcasting transaction payload to Stellar Horizon network...");
-      if (signedPayload) {
-        addLog(`Idempotency active: broadcasting cached signed XDR (${signedPayload.substring(0, 16)}...)`);
-      } else {
-        addLog("Broadcasting transaction payload to Stellar Horizon network...");
-      }
-
-      await new Promise((r) => setTimeout(r, 2000));
+      addLog("Broadcasting signed transaction to Stellar Horizon network...");
 
       if (simulatorOutcome === "fail_submit") {
-        setSubmitStatus("error");
-        setErrorType("network");
-        const err = "Network Error: Broadcast timed out or Horizon node was unreachable. You can safely retry without resigning.";
-        setErrorMessage(err);
-        setAlertAnnouncement("Network error during broadcast. Payload is cached and safe to retry without re-signing.");
-        addLog("ERROR: Connection timeout during broadcast to Horizon node.");
-        addLog("SAFE TO RETRY: The signed transaction envelope (XDR) is cached. Retrying will not duplicate payment.");
+        failStage({
+          stage: "submit",
+          retry: "submit",
+          type: "network",
+          message: "Network Error: Broadcast timed out or Horizon node was unreachable. You can safely retry without resigning.",
+          alert: "Network error during broadcast. Payload is cached and safe to retry without re-signing.",
+          log: "ERROR: Connection timeout during broadcast to Horizon node.",
+        });
+        addLog("SAFE TO RETRY: The signed transaction is kept. Retrying will not duplicate payment.");
         return;
       }
 
+      let txHash: string;
+      try {
+        const result = await submitSignedXdr(signed.signedXdr, signed.idempotencyKey);
+        if (typeof result?.hash !== "string" || result.hash.length === 0) {
+          throw new Error("Submission response did not include a transaction hash.");
+        }
+        txHash = result.hash;
+      } catch (err) {
+        applyStageError(err, "submit");
+        return;
+      }
+
+      signedRef.current = null;
       setSubmitStatus("success");
       setTxStep("completed");
       setAnnouncement("Transaction confirmed on the Stellar ledger! Payment completed.");
-      addLog("Transaction confirmed in ledger! Fetching tx hash...");
-
-      // Complete payment
-      const txHash = "tx_" + Math.random().toString(36).substring(2, 12) + Math.random().toString(36).substring(2, 12);
+      addLog("Transaction confirmed in ledger.");
       addLog(`Transaction Hash: ${txHash}`);
 
       await new Promise((r) => setTimeout(r, 1000));
@@ -213,7 +457,7 @@ export function ActivePaymentState({
   const handlePay = async () => {
     if (!showPreview) {
       setShowPreview(true);
-      setReviewedSimulationIdentity(getSimulationIdentity(simulation));
+      setReviewedSimulationIdentity(getSimulationIdentity(effectiveSimulation));
       setAnnouncement("Reviewing payment with the current transaction simulation.");
       return;
     }
@@ -225,7 +469,7 @@ export function ActivePaymentState({
   };
 
   const handleRefreshReview = () => {
-    setReviewedSimulationIdentity(getSimulationIdentity(simulation));
+    setReviewedSimulationIdentity(getSimulationIdentity(effectiveSimulation));
     setAnnouncement("Review refreshed with the current transaction simulation.");
     setAlertAnnouncement("");
   };
@@ -242,13 +486,7 @@ export function ActivePaymentState({
   };
 
   const handleRetryStep = () => {
-    if (errorType === "contract") {
-      runPipeline("simulate");
-    } else if (errorType === "rejection") {
-      runPipeline("sign");
-    } else if (errorType === "network") {
-      runPipeline("submit");
-    }
+    runPipeline(retryStage ?? "simulate");
   };
 
   const handleCancel = () => {
@@ -260,12 +498,14 @@ export function ActivePaymentState({
     setSubmitStatus("pending");
     setErrorType(null);
     setErrorMessage(null);
-    setSignedPayload(null);
+    composedRef.current = null;
+    signedRef.current = null;
+    setRetryStage(null);
     setLogs([]);
   };
 
   const hasSwapOptions = status.swapOptions && status.swapOptions.length > 0;
-  const reviewIsStale = isFeeReserveReviewStale(simulation, reviewedSimulationIdentity);
+  const reviewIsStale = isFeeReserveReviewStale(effectiveSimulation, reviewedSimulationIdentity);
 
   const summaryDetails = [
     { label: "Destination", value: status.destinationPublicKey },
@@ -423,6 +663,7 @@ export function ActivePaymentState({
                     {errorType === "contract" && "Simulation Contract Failure"}
                     {errorType === "rejection" && "Wallet Signature Request Rejected"}
                     {errorType === "network" && "Horizon Network Timeout"}
+                    {errorType === "wallet" && "Wallet Unavailable"}
                   </h4>
                   <p className="text-xs text-danger/90 mt-1 leading-relaxed">
                     {errorMessage}
@@ -501,9 +742,13 @@ export function ActivePaymentState({
                   className="flex-[2] py-3.5 bg-indigo-600 hover:bg-indigo-700 text-white font-black rounded-xl transition flex items-center justify-center gap-2 shadow-lg focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300"
                 >
                   <RefreshCw size={16} className="animate-spin-slow" />
-                  {errorType === "contract" && "Retry Simulation"}
-                  {errorType === "rejection" && "Try Signing Again"}
-                  {errorType === "network" && "Retry Broadcast"}
+                  {errorType === "wallet"
+                    ? "Check Wallet & Retry"
+                    : retryStage === "sign"
+                      ? "Try Signing Again"
+                      : retryStage === "submit"
+                        ? "Retry Broadcast"
+                        : "Retry Simulation"}
                 </button>
               </>
             ) : (
@@ -752,7 +997,7 @@ export function ActivePaymentState({
             }
           />
           <SimulationCostDisclosure
-            simulation={simulation}
+            simulation={effectiveSimulation}
             reviewedIdentity={reviewedSimulationIdentity}
             onRefreshReview={handleRefreshReview}
           />
