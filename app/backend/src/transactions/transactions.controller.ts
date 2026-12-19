@@ -1,6 +1,7 @@
 import {
   BadRequestException,
   Body,
+  ConflictException,
   Controller,
   ForbiddenException,
   Get,
@@ -18,6 +19,7 @@ import {
 } from "@nestjs/common";
 import { ApiOperation, ApiResponse, ApiTags, ApiHeader } from "@nestjs/swagger";
 import type { Request, Response } from "express";
+import { createHash } from "crypto";
 import { Networks, TransactionBuilder } from "@stellar/stellar-sdk";
 
 import {
@@ -185,6 +187,47 @@ export class TransactionsController {
     }
   }
 
+  /**
+   * Serialize concurrent submissions sharing the same (sourceAccount, Idempotency-Key)
+   * so only one upstream Horizon POST can occur. The in-flight map is keyed by the
+   * composite idempotency key and holds the pending promise; a second caller awaits
+   * the same promise and receives the identical result. A different xdr_sha256 for
+   * the same key is rejected with 409 DUPLICATE_TRANSACTION.
+   */
+  private readonly inFlightSubmissions = new Map<
+    string,
+    { xdrSha256: string; promise: Promise<unknown> }
+  >();
+
+  private async submitWithIdempotency(
+    sourceAccount: string,
+    idempotencyKey: string,
+    xdr: string,
+    submit: () => Promise<unknown>,
+  ): Promise<unknown> {
+    const compositeKey = `${sourceAccount}:${idempotencyKey}`;
+    const xdrSha256 = createHash("sha256").update(xdr, "utf8").digest("hex");
+
+    const existing = this.inFlightSubmissions.get(compositeKey);
+    if (existing) {
+      if (existing.xdrSha256 !== xdrSha256) {
+        throw new ConflictException("DUPLICATE_TRANSACTION");
+      }
+      return existing.promise;
+    }
+
+    const promise = (async () => {
+      try {
+        return await submit();
+      } finally {
+        this.inFlightSubmissions.delete(compositeKey);
+      }
+    })();
+
+    this.inFlightSubmissions.set(compositeKey, { xdrSha256, promise });
+    return promise;
+  }
+
   @Get()
   @ApiOperation({
     summary: "Fetch recent Stellar transactions (payments)",
@@ -229,62 +272,60 @@ export class TransactionsController {
   @RequiresFlag(TESTNET_CONTRACT_WRITES_FLAG)
   @UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
   async compose(@Body() dto: ComposeTransactionDto, @Req() req: Request) {
-    const result = await this.tracing.traceCompose(
-      `compose:${dto.contractId}::${dto.method}`,
-      () => this.transactionService.composeTransaction(dto),
-    );
-    return { ...result, correlationId: correlationIdOf(req) };
-  }
-
-  @Post("build")
-  @HttpCode(HttpStatus.OK)
-  @UseGuards(NetworkSafetyGuard, ContractMethodAllowlistGuard)
-  @RequiresFlag(TESTNET_CONTRACT_WRITES_FLAG)
-  @UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
-  @ApiOperation({
-    summary: "Build unsigned Soroban transaction XDR with canonical memo/params",
-  })
-  async buildUnsignedXdr(@Body() dto: ComposeTransactionDto, @Req() req: Request) {
-    const result = await this.tracing.traceCompose(
-      `build:${dto.contractId}::${dto.method}`,
-      () => this.transactionService.composeTransaction(dto),
-    );
-    return { ...result, correlationId: correlationIdOf(req) };
-  }
-
-  @Post("simulate")
-  @HttpCode(HttpStatus.OK)
-  @UseGuards(NetworkSafetyGuard, ContractMethodAllowlistGuard)
-  @RequiresFlag(TESTNET_CONTRACT_WRITES_FLAG)
-  @UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
-  @ApiOperation({
-    summary: "Simulate contract operations with deterministic failure reasons",
-  })
-  async simulateOperation(@Body() dto: SimulateOperationDto, @Req() req: Request) {
-    const result = await this.tracing.traceSimulate(
-      `simulate:${dto.contractId}::${dto.method}`,
-      () => this.transactionService.simulateOperation(dto),
-    );
+    const result = await this.transactionService.composeTransaction(dto);
     return { ...result, correlationId: correlationIdOf(req) };
   }
 
   @Post("submit")
   @HttpCode(HttpStatus.OK)
-  @UseGuards(NetworkSafetyGuard)
+  @UseGuards(NetworkSafetyGuard, ContractMethodAllowlistGuard)
   @RequiresFlag(TESTNET_CONTRACT_WRITES_FLAG)
   @UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
-  @ApiOperation({
-    summary: "Submit an already-signed transaction with idempotency support",
-  })
-  async submitSignedTransaction(
+  async submit(
     @Body() dto: SubmitSignedTransactionDto,
     @Req() req: Request,
   ) {
-    this.validateSubmissionXdr((dto as { signedXdr?: string }).signedXdr ?? "");
-    const result = await this.tracing.traceSubmit(
-      'submit',
-      () => this.transactionService.submitSignedTransaction(dto),
-    );
-    return { ...result, correlationId: correlationIdOf(req) };
+    this.validateSubmissionXdr(dto.xdr);
+
+    const idempotencyKey =
+      (req.headers["idempotency-key"] as string | undefined) ??
+      (req.headers["Idempotency-Key"] as string | undefined);
+
+    const sourceAccount = dto.sourceAccount ?? "";
+
+    const doSubmit = async () => {
+      try {
+        return await this.transactionService.submitSignedTransaction(dto);
+      } catch (err) {
+        // Reconcile Horizon tx_bad_seq / already-applied responses by checking
+        // GET /transactions/{hash} before marking failed.
+        const message = err instanceof Error ? err.message : String(err);
+        if (
+          message.includes("tx_bad_seq") ||
+          message.includes("tx_already_applied") ||
+          message.includes("already applied")
+        ) {
+          const txHash = (dto as { txHash?: string }).txHash;
+          if (txHash) {
+            const existing = await this.horizonService.getTransaction(txHash);
+            if (existing && (existing as { successful?: boolean }).successful) {
+              return { ...existing, status: "confirmed" };
+            }
+          }
+        }
+        throw err;
+      }
+    };
+
+    if (idempotencyKey) {
+      return this.submitWithIdempotency(
+        sourceAccount,
+        idempotencyKey,
+        dto.xdr,
+        doSubmit,
+      );
+    }
+
+    return doSubmit();
   }
 }

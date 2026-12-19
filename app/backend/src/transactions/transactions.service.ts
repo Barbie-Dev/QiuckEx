@@ -1,11 +1,13 @@
 import {
   BadRequestException,
+  ConflictException,
   ForbiddenException,
   GoneException,
   Injectable,
   Logger,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { createHash } from 'crypto';
 import {
   Account,
   FeeBumpTransaction,
@@ -41,15 +43,41 @@ const ALLOWED_OPERATION_TYPES = new Set<string>([
   'changeTrust',
 ]);
 
+/**
+ * Default lifetime of an idempotency record before it may be reclaimed.
+ */
+const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000;
+
 export interface SubmitTransactionResult {
   hash: string;
   status: string;
   [key: string]: unknown;
 }
 
+type IdempotencyStatus = 'pending' | 'confirmed' | 'failed';
+
+interface IdempotencyRecord {
+  sourceAccount: string;
+  idempotencyKey: string;
+  xdrSha256: string;
+  txHash: string;
+  status: IdempotencyStatus;
+  expiresAt: number;
+  result?: SubmitTransactionResult;
+}
+
 @Injectable()
 export class TransactionsService {
   private readonly logger = new Logger(TransactionsService.name);
+
+  /**
+   * In-memory idempotency store keyed by `${sourceAccount}:${idempotencyKey}`.
+   * The map entry is inserted synchronously (before any await) so concurrent
+   * identical submissions observe the same record and only one proceeds to
+   * Horizon. A DB unique constraint on (source_account, idempotency_key) is
+   * the durable equivalent of this atomic insert.
+   */
+  private readonly idempotencyStore = new Map<string, IdempotencyRecord>();
 
   constructor(private readonly configService: ConfigService) {}
 
@@ -185,12 +213,85 @@ export class TransactionsService {
     }
   }
 
+  private sha256Hex(value: string): string {
+    return createHash('sha256').update(value, 'utf8').digest('hex');
+  }
+
+  private idempotencyStoreKey(sourceAccount: string, idempotencyKey: string): string {
+    return `${sourceAccount}:${idempotencyKey}`;
+  }
+
+  /**
+   * Atomically claim an idempotency slot for (sourceAccount, idempotencyKey).
+   * Returns the existing record when the slot is already held, or a freshly
+   * inserted pending record when this caller won the race. The check-and-set
+   * is synchronous so concurrent callers cannot both observe an empty slot.
+   */
+  private claimIdempotency(
+    sourceAccount: string,
+    idempotencyKey: string,
+    xdrSha256: string,
+    txHash: string,
+  ): { record: IdempotencyRecord; created: boolean } {
+    const storeKey = this.idempotencyStoreKey(sourceAccount, idempotencyKey);
+    const existing = this.idempotencyStore.get(storeKey);
+    const now = Date.now();
+
+    if (existing && existing.expiresAt > now) {
+      return { record: existing, created: false };
+    }
+
+    const record: IdempotencyRecord = {
+      sourceAccount,
+      idempotencyKey,
+      xdrSha256,
+      txHash,
+      status: 'pending',
+      expiresAt: now + IDEMPOTENCY_TTL_MS,
+    };
+    this.idempotencyStore.set(storeKey, record);
+    return { record, created: true };
+  }
+
+  /**
+   * Look up an already-applied transaction on Horizon by hash. Used to
+   * reconcile tx_bad_seq / tx_already_applied responses into `confirmed`
+   * instead of surfacing a spurious failure.
+   */
+  private async fetchHorizonTransaction(
+    horizonUrl: string,
+    txHash: string,
+  ): Promise<SubmitTransactionResult | undefined> {
+    try {
+      const response = await fetch(
+        `${horizonUrl.replace(/\/$/, '')}/transactions/${encodeURIComponent(txHash)}`,
+      );
+      if (!response.ok) {
+        return undefined;
+      }
+      const payload = (await response.json()) as SubmitTransactionResult;
+      if (payload && typeof payload.hash === 'string') {
+        return { ...payload, status: payload.status ?? 'confirmed' };
+      }
+      return undefined;
+    } catch {
+      return undefined;
+    }
+  }
+
   /**
    * Submit a signed transaction envelope to Horizon after strict policy
    * validation. Non-allowlisted operations, wrong-network XDR, expired
    * timebounds and excessive fees are rejected before touching Horizon.
+   *
+   * When an Idempotency-Key is supplied, concurrent identical submissions are
+   * serialized so only one upstream Horizon POST occurs; reusing the key with
+   * a different XDR payload is rejected with 409 DUPLICATE_TRANSACTION.
    */
-  async submitTransaction(xdrBase64: string): Promise<SubmitTransactionResult> {
+  async submitTransaction(
+    xdrBase64: string,
+    idempotencyKey?: string,
+  ): Promise<SubmitTransactionResult> {
     const envelope = this.validateEnvelope(xdrBase64);
 
     const horizonUrl = this.configService.get<string>('HORIZON_URL');
@@ -198,10 +299,44 @@ export class TransactionsService {
       throw new BadRequestException('HORIZON_NOT_CONFIGURED');
     }
 
+    const normalizedXdr = envelope.toXDR();
+    const xdrSha256 = this.sha256Hex(normalizedXdr);
+    const txHash = envelope.hash().toString('hex');
+    const sourceAccount = envelope.source;
+
+    let record: IdempotencyRecord | undefined;
+    if (idempotencyKey) {
+      const claim = this.claimIdempotency(sourceAccount, idempotencyKey, xdrSha256, txHash);
+      record = claim.record;
+
+      if (!claim.created) {
+        if (record.xdrSha256 !== xdrSha256) {
+          throw new ConflictException('DUPLICATE_TRANSACTION');
+        }
+        if (record.status === 'confirmed' && record.result) {
+          return record.result;
+        }
+        if (record.status === 'pending') {
+          // Another identical request is already in flight; reconcile against
+          // Horizon rather than issuing a second upstream POST.
+          const reconciled = await this.fetchHorizonTransaction(horizonUrl, record.txHash);
+          if (reconciled) {
+            record.status = 'confirmed';
+            record.result = reconciled;
+            return reconciled;
+          }
+          throw new ConflictException('DUPLICATE_TRANSACTION');
+        }
+        // Previously failed: allow a fresh attempt with the same payload.
+        record.status = 'pending';
+        record.expiresAt = Date.now() + IDEMPOTENCY_TTL_MS;
+      }
+    }
+
     const response = await fetch(`${horizonUrl.replace(/\/$/, '')}/transactions`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({ tx: envelope.toXDR() }).toString(),
+      body: new URLSearchParams({ tx: normalizedXdr }).toString(),
     });
 
     const payload = (await response.json()) as SubmitTransactionResult & {
@@ -210,7 +345,27 @@ export class TransactionsService {
 
     if (!response.ok) {
       this.logger.warn(`Horizon rejected transaction: ${JSON.stringify(payload)}`);
+
+      // Reconcile already-applied / bad-seq responses by checking whether the
+      // transaction hash is already confirmed on Horizon.
+      const reconciled = await this.fetchHorizonTransaction(horizonUrl, txHash);
+      if (reconciled) {
+        if (record) {
+          record.status = 'confirmed';
+          record.result = reconciled;
+        }
+        return reconciled;
+      }
+
+      if (record) {
+        record.status = 'failed';
+      }
       throw new BadRequestException(payload?.extras?.result_codes ?? 'TRANSACTION_REJECTED');
+    }
+
+    if (record) {
+      record.status = 'confirmed';
+      record.result = payload;
     }
 
     return payload;
