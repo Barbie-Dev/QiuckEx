@@ -74,10 +74,12 @@ export type FetchListingsOptions = {
   limit?: number;
   cursor?: string;
   bypassCache?: boolean;
+  /** Aborts the request, e.g. when the viewing wallet account changes. */
+  signal?: AbortSignal;
 };
 
 export async function fetchListings(options: FetchListingsOptions = {}): Promise<MarketplaceListing[]> {
-  const { limit = 100, cursor, bypassCache = false } = options;
+  const { limit = 100, cursor, bypassCache = false, signal } = options;
 
   if (!bypassCache && cachedListings) {
     return cachedListings;
@@ -93,6 +95,7 @@ export async function fetchListings(options: FetchListingsOptions = {}): Promise
     const response = await fetch(url.toString(), {
       method: "GET",
       headers: { Accept: "application/json" },
+      signal,
     });
 
     if (!response.ok) {
@@ -114,10 +117,13 @@ export async function fetchListings(options: FetchListingsOptions = {}): Promise
   }
 }
 
-export async function fetchUserBids(publicKey = resolvePublicKey()): Promise<UserBid[]> {
-  const listings = await fetchListings({ bypassCache: true });
+export async function fetchUserBids(
+  publicKey = resolvePublicKey(),
+  signal?: AbortSignal,
+): Promise<UserBid[]> {
+  const listings = await fetchListings({ bypassCache: true, signal });
   const details = await Promise.all(
-    listings.map((listing) => fetchListingDetail(listing.id, publicKey)),
+    listings.map((listing) => fetchListingDetail(listing.id, publicKey, signal)),
   );
 
   return details.flatMap((detail) => {
@@ -139,8 +145,11 @@ export async function fetchUserBids(publicKey = resolvePublicKey()): Promise<Use
   });
 }
 
-export async function fetchUserListings(publicKey = resolvePublicKey()): Promise<UserListing[]> {
-  const listings = await fetchListings({ bypassCache: true });
+export async function fetchUserListings(
+  publicKey = resolvePublicKey(),
+  signal?: AbortSignal,
+): Promise<UserListing[]> {
+  const listings = await fetchListings({ bypassCache: true, signal });
   return listings
     .filter((listing) => listing.ownerAddress === formatPublicKey(publicKey))
     .map((listing) => ({
@@ -211,6 +220,7 @@ export class ListingDetailNotFoundError extends Error {
 export async function fetchListingDetail(
   listingId: string,
   viewerPublicKey?: string,
+  signal?: AbortSignal,
 ): Promise<MarketplaceListingDetail> {
   const url = new URL(`${getQuickexApiBase()}/marketplace/${listingId}/detail`);
   if (viewerPublicKey?.trim()) {
@@ -220,6 +230,7 @@ export async function fetchListingDetail(
   const response = await fetch(url.toString(), {
     method: "GET",
     headers: { Accept: "application/json" },
+    signal,
   });
 
   if (response.status === 404) {

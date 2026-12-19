@@ -159,16 +159,22 @@ function DashboardContent() {
 
   useEffect(() => {
     const forPublicKey = activePublicKeyRef.current;
+    // Switching accounts aborts marketplace requests still in flight for the previous one.
+    const marketplaceAbort = new AbortController();
     void refreshActivity();
-    void fetchUserBids(forPublicKey).then((bids) => {
+    void fetchUserBids(forPublicKey, marketplaceAbort.signal).then((bids) => {
       if (activePublicKeyRef.current === forPublicKey) {
         setUserBids(bids);
       }
+    }).catch((error: unknown) => {
+      if (!marketplaceAbort.signal.aborted) throw error;
     });
-    void fetchUserListings(forPublicKey).then((listings) => {
+    void fetchUserListings(forPublicKey, marketplaceAbort.signal).then((listings) => {
       if (activePublicKeyRef.current === forPublicKey) {
         setUserListings(listings);
       }
+    }).catch((error: unknown) => {
+      if (!marketplaceAbort.signal.aborted) throw error;
     });
 
     const unsubscribe = cacheInvalidator.subscribe((event) => {
@@ -181,7 +187,10 @@ function DashboardContent() {
         void loadMetrics({ forceRefresh: true });
       }
     });
-    return () => unsubscribe();
+    return () => {
+      marketplaceAbort.abort();
+      unsubscribe();
+    };
   }, [feedRetryCount, loadMetrics, refreshActivity, activePublicKey]);
 
   useEffect(() => {
