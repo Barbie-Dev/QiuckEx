@@ -85,3 +85,51 @@ export async function saveMerchantPaymentPreferences(
   const result = await parseResponse<{ preferences: MerchantPaymentPreferences }>(response);
   return result.preferences;
 }
+export const MERCHANT_PREFERENCE_MAX_ACCEPTED_ASSETS = 8;
+
+/**
+ * Client-side guard run before any wallet prompt. Mirrors the backend rules:
+ * 1..8 unique supported assets, and the settlement asset must be accepted.
+ * Returns a user-facing message, or null when the selection is valid.
+ */
+export function validateMerchantPreferenceSelection(input: {
+  acceptedAssets: readonly string[];
+  settlementAsset: string;
+}): string | null {
+  const supported = new Set<string>(MERCHANT_PREFERENCE_ASSETS);
+  const unique = new Set(input.acceptedAssets);
+  if (input.acceptedAssets.length === 0) {
+    return 'Select at least one accepted asset.';
+  }
+  if (unique.size !== input.acceptedAssets.length) {
+    return 'Each accepted asset can only be selected once.';
+  }
+  if (input.acceptedAssets.length > MERCHANT_PREFERENCE_MAX_ACCEPTED_ASSETS) {
+    return `You can accept at most ${MERCHANT_PREFERENCE_MAX_ACCEPTED_ASSETS} assets.`;
+  }
+  if (input.acceptedAssets.some((asset) => !supported.has(asset))) {
+    return 'One or more selected assets are not supported.';
+  }
+  if (!supported.has(input.settlementAsset)) {
+    return 'The preferred requested asset is not supported.';
+  }
+  if (!unique.has(input.settlementAsset)) {
+    return 'The preferred requested asset must be one of the accepted assets.';
+  }
+  return null;
+}
+
+export function isMerchantPreferencesConflict(error: unknown): error is MerchantPreferencesRequestError {
+  return error instanceof MerchantPreferencesRequestError
+    && (error.status === 409 || error.code === 'MERCHANT_PREFERENCES_CONFLICT');
+}
+
+export function isMerchantPreferencesUnavailable(error: unknown): boolean {
+  return error instanceof MerchantPreferencesRequestError
+    && (error.status === 503 || error.code === 'MERCHANT_PREFERENCES_DISABLED');
+}
+
+export function isMerchantPreferencesExpired(error: unknown): boolean {
+  return error instanceof MerchantPreferencesRequestError
+    && (error.status === 410 || error.code === 'MERCHANT_PREFERENCES_EXPIRED');
+}
