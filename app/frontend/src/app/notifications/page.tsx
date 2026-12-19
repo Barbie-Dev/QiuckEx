@@ -48,8 +48,19 @@ function NotificationsPageContent() {
   const pathname = usePathname();
   const router = useRouter();
   const searchParams = useSearchParams();
-  const { notifications, unreadCount, markAsRead, markAllAsRead } =
-    useNotificationCenter();
+  const {
+    notifications,
+    unreadCount,
+    markAsRead,
+    markAllAsRead,
+    status,
+    isDegraded,
+    hasMore,
+    isLoadingMore,
+    actionError,
+    loadMore,
+    retry,
+  } = useNotificationCenter();
 
   const activeCategory = normalizeCategory(searchParams.get("category"));
   const activeReadState = normalizeReadState(searchParams.get("status"));
@@ -169,6 +180,30 @@ function NotificationsPageContent() {
           </div>
         </header>
 
+        {isDegraded && (
+          <div
+            role="alert"
+            className="mt-8 flex flex-col gap-3 rounded-[2rem] border border-warning-soft bg-warning-soft p-6 text-warning sm:flex-row sm:items-center sm:justify-between"
+          >
+            <p className="text-sm font-semibold">
+              Notifications are temporarily unavailable. The list may be out of date.
+            </p>
+            <button
+              type="button"
+              onClick={retry}
+              className="rounded-full border border-warning px-4 py-2 text-sm font-semibold transition hover:bg-surface"
+            >
+              Retry
+            </button>
+          </div>
+        )}
+
+        {actionError && (
+          <p role="alert" className="mt-4 text-sm text-warning">
+            {actionError}
+          </p>
+        )}
+
         <section className="mt-8 rounded-[2rem] border border-border-strong bg-surface p-8 backdrop-blur">
           <div className="flex flex-col gap-6 lg:flex-row lg:items-end lg:justify-between">
             <div className="space-y-3">
@@ -239,6 +274,23 @@ function NotificationsPageContent() {
               }
             />
           </div>
+
+          {status === "loading" && notifications.length === 0 && (
+            <p className="mt-6 text-center text-sm text-subtle">Loading notifications...</p>
+          )}
+
+          {hasMore && (
+            <div className="mt-6 flex justify-center">
+              <button
+                type="button"
+                onClick={() => void loadMore()}
+                disabled={isLoadingMore}
+                className="rounded-full border border-border-strong bg-surface px-5 py-2.5 text-sm font-semibold text-foreground transition hover:bg-surface-strong disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                {isLoadingMore ? "Loading..." : "Load more notifications"}
+              </button>
+            </div>
+          )}
         </section>
       </div>
     </div>
