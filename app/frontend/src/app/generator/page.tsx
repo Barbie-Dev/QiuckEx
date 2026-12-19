@@ -47,6 +47,13 @@ import {
 } from '@/lib/linkGenerator';
 import { notifyLinkCreated } from '@/lib/cacheInvalidation';
 import { createSubmissionKey } from '@/lib/submissionGuard';
+import { useBootstrap } from '@/contexts/BootstrapContext';
+import {
+  classifyPreflightFailure,
+  formatStroopsAsXlm,
+  isSorobanPreflightEnabled,
+  PreflightFailure,
+} from '@/lib/sorobanPreflight';
 import { MerchantPaymentPreferences } from '@/hooks/merchantPaymentPreferencesApi';
 
 type ValidationErrors = Partial<
@@ -102,6 +109,7 @@ type ComposeSuccess = {
     totalFee?: string;
   };
   resourceEstimate?: Record<string, number>;
+  contractId?: string;
   simulationLatencyMs?: number;
 };
 
@@ -194,9 +202,14 @@ export default function Generator() {
   const [preflightResult, setPreflightResult] = useState<
     ComposeSuccess | ComposeError | null
   >(null);
-  const [preflightUnavailable, setPreflightUnavailable] = useState<
-    string | null
+  const [preflightFailure, setPreflightFailure] = useState<
+    PreflightFailure | null
   >(null);
+  const { config: bootstrapConfig } = useBootstrap();
+  const preflightEnabled = isSorobanPreflightEnabled({
+    featureFlags: bootstrapConfig.backendMetadata.featureFlags,
+    network: bootstrapConfig.network.environment,
+  });
 
   const [errors, setErrors] = useState<ValidationErrors>({});
   const [templates, setTemplates] = useState<InvoiceTemplate[]>(DEFAULT_TEMPLATES);
@@ -689,43 +702,22 @@ export default function Generator() {
     }
     setPreflightLoading(true);
     setPreflightResult(null);
-    setPreflightUnavailable(null);
+    setPreflightFailure(null);
     try {
       const res = await fetch(`${apiBase}/stellar/soroban-preflight`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ sourceAccount: pk }),
       });
-      const json = (await res.json()) as ComposeSuccess | ComposeError | {
-        message?: string;
-        code?: string;
-      };
-      const message =
-        typeof json === "object" &&
-        json !== null &&
-        "message" in json &&
-        typeof json.message === "string"
-          ? json.message
-          : null;
-      if (res.status === 503) {
-        setPreflightUnavailable(
-          message ?? t('preflightUnavailable'),
-        );
-        return;
-      }
+      const json: unknown = await res.json().catch(() => null);
       if (!res.ok) {
-        setPreflightResult({
-          success: false,
-          userMessage: message ?? t('preflightFailed'),
-        });
+        // Preflight is diagnostics only: a failure here never blocks classic link creation.
+        setPreflightFailure(classifyPreflightFailure(res.status, json));
         return;
       }
       setPreflightResult(json as ComposeSuccess | ComposeError);
     } catch {
-      setPreflightResult({
-        success: false,
-        userMessage: t('networkError'),
-      });
+      setPreflightFailure({ kind: "error", message: null });
     } finally {
       setPreflightLoading(false);
     }
@@ -1600,16 +1592,21 @@ export default function Generator() {
                       </div>
                     </div>
 
-                    <div className="rounded-2xl border border-border-strong bg-background/60 p-4 space-y-3">
-                      <h3 className="text-xs font-black uppercase tracking-widest text-muted">
-                        {t('sorobanPreflight')}
-                      </h3>
+                    {preflightEnabled && (
+                    <details className="rounded-2xl border border-border-strong bg-background/60 p-4 space-y-3 group">
+                      <summary className={`cursor-pointer text-xs font-black uppercase tracking-widest text-muted rounded ${FOCUS_RING_CLASS}`}>
+                        {t('sorobanPreflight', 'Soroban Preflight Diagnostics')}
+                      </summary>
                       <p className="text-xs text-muted">
-                        {t('sorobanPreflightDescription')}
+                        {t('sorobanPreflightDescription', 'Simulates the QuickEx contract call to estimate fees and storage. Classic payment links do not depend on this check.')}
+                      </p>
+                      <p className="text-xs text-subtle">
+                        {t('preflightNetworkLabel', 'Network')}: {bootstrapConfig.network.environment}
                       </p>
                       <input
                         type="text"
                         placeholder={t('sourceAccountPlaceholder')}
+                        aria-label={t('sourceAccountPlaceholder')}
                         value={preflightAccount}
                         onChange={(e) => setPreflightAccount(e.target.value)}
                         className={`w-full bg-card/80 border border-border-strong rounded-xl p-3 font-mono text-sm ${FOCUS_RING_CLASS}`}
@@ -1624,10 +1621,21 @@ export default function Generator() {
                           ? t('simulating')
                           : t('runPreflight')}
                       </button>
-                      {preflightUnavailable && (
-                        <p role="alert" className="text-amber-400 text-sm">
-                          {preflightUnavailable}
-                        </p>
+                      {preflightFailure && (
+                        <div role="alert" className="rounded-xl border border-amber-400/40 bg-amber-500/10 p-3 text-sm text-amber-300 space-y-1">
+                          <p className="font-bold" data-testid="preflight-status">
+                            {preflightFailure.kind === "contract-not-configured" &&
+                              t('preflightContractNotConfigured', 'Contract not configured (CONTRACT_NOT_CONFIGURED). Preflight is unavailable on this server.')}
+                            {preflightFailure.kind === "restore-required" &&
+                              t('preflightRestoreRequired', 'Ledger archival: contract state must be restored (RESTORE_REQUIRED) before this call can run.')}
+                            {preflightFailure.kind === "network-mismatch" &&
+                              t('preflightNetworkMismatch', 'Network mismatch between this app and the server. Check the configured Stellar network.')}
+                            {preflightFailure.kind === "unavailable" &&
+                              t('preflightUnavailable', 'Preflight is temporarily unavailable. Try again shortly.')}
+                            {preflightFailure.kind === "error" &&
+                              (preflightFailure.message ?? t('preflightFailed', 'Preflight failed.'))}
+                          </p>
+                        </div>
                       )}
                       {preflightResult && preflightResult.success === false && (
                         <p className="text-red-400 text-sm">
@@ -1637,11 +1645,27 @@ export default function Generator() {
                         </p>
                       )}
                       {preflightResult && preflightResult.success === true && (
-                        <div className="text-sm text-emerald-400 space-y-1">
+                        <div className="text-sm text-emerald-400 space-y-1" data-testid="preflight-success">
                           <p>{t('simulationOk')}</p>
                           {preflightResult.feeEstimate?.totalFeeXLM && (
                             <p className="font-mono text-muted">
                               {t('totalFee', { totalFee: preflightResult.feeEstimate.totalFeeXLM })}
+                            </p>
+                          )}
+                          {preflightResult.feeEstimate?.totalFee &&
+                            formatStroopsAsXlm(preflightResult.feeEstimate.totalFee) && (
+                              <p className="font-mono text-muted">
+                                {t('totalFee', { totalFee: formatStroopsAsXlm(preflightResult.feeEstimate.totalFee) })}
+                              </p>
+                            )}
+                          {preflightResult.resourceEstimate && (
+                            <p className="text-xs text-muted">
+                              {t('preflightFootprint', 'Footprint')}: {t('preflightFootprintSimulated', 'simulated')}
+                            </p>
+                          )}
+                          {preflightResult.contractId && (
+                            <p className="font-mono text-xs text-muted break-all">
+                              {t('preflightContractId', 'Contract ID')}: {preflightResult.contractId}
                             </p>
                           )}
                           {typeof preflightResult.simulationLatencyMs ===
@@ -1652,7 +1676,8 @@ export default function Generator() {
                           )}
                         </div>
                       )}
-                    </div>
+                    </details>
+                    )}
                   </div>
                 )}
               </div>
