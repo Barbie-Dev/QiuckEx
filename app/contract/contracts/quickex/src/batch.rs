@@ -2,9 +2,11 @@
 //!
 //! Each function processes a `Vec` of inputs and returns a `Vec` of per-item
 //! results so callers can distinguish individual failures from successes.
-//! Operations are non-atomic: a failure on item N does not roll back items
-//! that already succeeded.  A hard cap (`MAX_BATCH_SIZE`) prevents runaway
-//! instruction or storage usage.
+//! Best-effort operations are non-atomic: a failure on item N does not roll
+//! back items that already succeeded.  Atomic variants validate every item
+//! before performing any storage writes, so a failure on item N leaves zero
+//! mutations across items `0..N-1`.  A hard cap (`MAX_BATCH_SIZE`) prevents
+//! runaway instruction or storage usage.
 
 use soroban_sdk::{contracttype, Address, Env, Vec};
 
@@ -23,6 +25,29 @@ pub struct BatchItemResult {
     pub success: bool,
     /// Non-zero on failure; maps to `QuickexError` discriminant.
     pub error_code: u32,
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Shared helpers
+// ────────────────────────────────────────────────────────────────────────────
+
+/// Deterministically reject duplicate escrow IDs within a single batch call.
+/// Returns `Err(QuickexError::InvalidAmount)` if any ID appears more than once.
+fn ensure_unique_ids(
+    env: &Env,
+    escrow_ids: &Vec<soroban_sdk::Bytes>,
+) -> Result<(), QuickexError> {
+    let len = escrow_ids.len();
+    for i in 0..len {
+        let a = escrow_ids.get(i).unwrap();
+        for j in (i + 1)..len {
+            let b = escrow_ids.get(j).unwrap();
+            if a == b {
+                return Err(QuickexError::InvalidAmount);
+            }
+        }
+    }
+    Ok(())
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -94,7 +119,8 @@ pub fn batch_create(
 // ────────────────────────────────────────────────────────────────────────────
 
 /// Release funds for multiple escrows.  Each escrow must be in `Pending` state
-/// and must not have expired.
+/// and must not have expired.  Best-effort: per-item failures do not roll back
+/// earlier successes.
 pub fn batch_release(
     env: &Env,
     caller: &Address,
@@ -105,6 +131,8 @@ pub fn batch_release(
     if escrow_ids.len() > MAX_BATCH_SIZE {
         return Err(QuickexError::InvalidAmount);
     }
+
+    ensure_unique_ids(env, &escrow_ids)?;
 
     let now = env.ledger().timestamp();
     let mut results: Vec<BatchItemResult> = Vec::new(env);
@@ -138,12 +166,60 @@ pub fn batch_release(
     Ok(results)
 }
 
+/// Atomic release: validates every escrow before performing any storage write.
+/// If any item is invalid, returns `Err` and leaves zero mutations across the
+/// entire batch.
+pub fn batch_release_atomic(
+    env: &Env,
+    caller: &Address,
+    escrow_ids: Vec<soroban_sdk::Bytes>,
+) -> Result<Vec<BatchItemResult>, QuickexError> {
+    caller.require_auth();
+
+    if escrow_ids.len() > MAX_BATCH_SIZE {
+        return Err(QuickexError::InvalidAmount);
+    }
+
+    ensure_unique_ids(env, &escrow_ids)?;
+
+    let now = env.ledger().timestamp();
+
+    // Pass 1: validate all items without mutating storage.
+    for id in escrow_ids.iter() {
+        let entry = match get_escrow(env, &id) {
+            Some(e) => e,
+            None => return Err(QuickexError::EscrowNotFound),
+        };
+
+        if entry.status != EscrowStatus::Pending {
+            return Err(QuickexError::AlreadySpent);
+        }
+
+        if entry.expires_at > 0 && now >= entry.expires_at {
+            return Err(QuickexError::EscrowExpired);
+        }
+    }
+
+    // Pass 2: all items valid — apply mutations.
+    let mut results: Vec<BatchItemResult> = Vec::new(env);
+    for (i, id) in escrow_ids.iter().enumerate() {
+        let idx = i as u32;
+        let mut entry = get_escrow(env, &id).unwrap();
+        entry.status = EscrowStatus::Spent;
+        store_escrow(env, &id, &entry);
+        results.push_back(BatchItemResult { index: idx, success: true, error_code: 0 });
+    }
+
+    Ok(results)
+}
+
 // ────────────────────────────────────────────────────────────────────────────
 // Batch refund
 // ────────────────────────────────────────────────────────────────────────────
 
 /// Refund expired escrows back to their owners.  Each escrow must have expired
-/// and still be in `Pending` state.
+/// and still be in `Pending` state.  Best-effort: per-item failures do not roll
+/// back earlier successes.
 pub fn batch_refund(
     env: &Env,
     caller: &Address,
@@ -154,6 +230,8 @@ pub fn batch_refund(
     if escrow_ids.len() > MAX_BATCH_SIZE {
         return Err(QuickexError::InvalidAmount);
     }
+
+    ensure_unique_ids(env, &escrow_ids)?;
 
     let now = env.ledger().timestamp();
     let mut results: Vec<BatchItemResult> = Vec::new(env);
@@ -179,6 +257,53 @@ pub fn batch_refund(
             continue;
         }
 
+        entry.status = EscrowStatus::Refunded;
+        store_escrow(env, &id, &entry);
+        results.push_back(BatchItemResult { index: idx, success: true, error_code: 0 });
+    }
+
+    Ok(results)
+}
+
+/// Atomic refund: validates every escrow before performing any storage write.
+/// If any item is invalid, returns `Err` and leaves zero mutations across the
+/// entire batch.
+pub fn batch_refund_atomic(
+    env: &Env,
+    caller: &Address,
+    escrow_ids: Vec<soroban_sdk::Bytes>,
+) -> Result<Vec<BatchItemResult>, QuickexError> {
+    caller.require_auth();
+
+    if escrow_ids.len() > MAX_BATCH_SIZE {
+        return Err(QuickexError::InvalidAmount);
+    }
+
+    ensure_unique_ids(env, &escrow_ids)?;
+
+    let now = env.ledger().timestamp();
+
+    // Pass 1: validate all items without mutating storage.
+    for id in escrow_ids.iter() {
+        let entry = match get_escrow(env, &id) {
+            Some(e) => e,
+            None => return Err(QuickexError::EscrowNotFound),
+        };
+
+        if entry.status != EscrowStatus::Pending {
+            return Err(QuickexError::AlreadySpent);
+        }
+
+        if entry.expires_at == 0 || now < entry.expires_at {
+            return Err(QuickexError::EscrowNotExpired);
+        }
+    }
+
+    // Pass 2: all items valid — apply mutations.
+    let mut results: Vec<BatchItemResult> = Vec::new(env);
+    for (i, id) in escrow_ids.iter().enumerate() {
+        let idx = i as u32;
+        let mut entry = get_escrow(env, &id).unwrap();
         entry.status = EscrowStatus::Refunded;
         store_escrow(env, &id, &entry);
         results.push_back(BatchItemResult { index: idx, success: true, error_code: 0 });
