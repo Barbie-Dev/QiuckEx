@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Filter } from "lucide-react";
 
 import { getQuickexApiBase } from "@/lib/api";
+import { useAdminAuth } from "@/hooks/useAdminAuth";
 
 type AuditLog = {
   id: string;
@@ -20,6 +21,7 @@ type AuditResponse = {
 
 export function AuditLogs() {
   const apiBase = useMemo(() => getQuickexApiBase(), []);
+  const { getHeaders, handleAdminResponse } = useAdminAuth();
   const [filter, setFilter] = useState("ALL");
   const [logs, setLogs] = useState<AuditLog[]>([]);
   const [error, setError] = useState<string | null>(null);
@@ -29,7 +31,14 @@ export function AuditLogs() {
 
     const load = async () => {
       try {
-        const response = await fetch(`${apiBase}/admin/audit`, { cache: "no-store" });
+        const response = await fetch(`${apiBase}/admin/audit`, {
+          cache: "no-store",
+          headers: getHeaders(),
+        });
+        // 401/403 ends the admin session; the gate hides these logs.
+        if (handleAdminResponse(response)) {
+          return;
+        }
         if (!response.ok) {
           throw new Error(`Audit fetch failed (${response.status})`);
         }
@@ -51,7 +60,7 @@ export function AuditLogs() {
     return () => {
       cancelled = true;
     };
-  }, [apiBase]);
+  }, [apiBase, getHeaders, handleAdminResponse]);
 
   const filteredLogs = logs.filter(
     (log) => filter === "ALL" || log.action === filter,

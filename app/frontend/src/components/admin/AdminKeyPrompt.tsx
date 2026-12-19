@@ -6,9 +6,11 @@ import { X } from "lucide-react";
 interface AdminKeyPromptProps {
   onKeySubmit: (key: string) => void;
   onClose?: () => void;
+  /** Message from the admin gate, e.g. why the previous session ended. */
+  errorMessage?: string | null;
 }
 
-export function AdminKeyPrompt({ onKeySubmit, onClose }: AdminKeyPromptProps) {
+export function AdminKeyPrompt({ onKeySubmit, onClose, errorMessage }: AdminKeyPromptProps) {
   const [key, setKey] = useState("");
   const [error, setError] = useState<string | null>(null);
 
@@ -60,9 +62,9 @@ export function AdminKeyPrompt({ onKeySubmit, onClose }: AdminKeyPromptProps) {
             />
           </div>
 
-          {error && (
-            <p className="text-sm text-warning bg-warning-soft px-3 py-2 rounded-md">
-              {error}
+          {(error || errorMessage) && (
+            <p role="alert" className="text-sm text-warning bg-warning-soft px-3 py-2 rounded-md">
+              {error ?? errorMessage}
             </p>
           )}
 

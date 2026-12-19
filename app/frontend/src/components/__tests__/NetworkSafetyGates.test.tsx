@@ -3,14 +3,21 @@ import "@testing-library/jest-dom/vitest";
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { AdminAuthGate } from "@/components/admin/AdminAuthGate";
 import { FeatureFlags } from "@/components/admin/FeatureFlags";
 import { SigningSummary } from "@/components/SigningSummary";
 import { WalletSigningFlow } from "@/components/wallet/WalletSigningFlow";
+import {
+  ADMIN_API_KEY_STORAGE,
+  announceAdminAuthFailed,
+} from "@/lib/admin/adminSession";
 
 const walletMocks = vi.hoisted(() => ({
   connectWallet: vi.fn(),
+  composeTransaction: vi.fn(),
   detectWallets: vi.fn(),
   fetchUnsignedXdr: vi.fn(),
+  newIdempotencyKey: vi.fn(),
   signXdr: vi.fn(),
   submitSignedXdr: vi.fn(),
 }));
@@ -26,8 +33,10 @@ vi.mock("@/lib/wallet/detectWallets", () => ({
 
 vi.mock("@/lib/wallet/walletSigning", () => ({
   WalletUserDeniedError: class WalletUserDeniedError extends Error {},
+  composeTransaction: walletMocks.composeTransaction,
   connectWallet: walletMocks.connectWallet,
   fetchUnsignedXdr: walletMocks.fetchUnsignedXdr,
+  newIdempotencyKey: walletMocks.newIdempotencyKey,
   signXdr: walletMocks.signXdr,
   submitSignedXdr: walletMocks.submitSignedXdr,
 }));
@@ -44,6 +53,10 @@ describe("WalletSigningFlow disabled states", () => {
   beforeEach(() => {
     walletMocks.connectWallet.mockReset();
     walletMocks.detectWallets.mockReset();
+    walletMocks.composeTransaction
+      .mockReset()
+      .mockResolvedValue({ unsignedXdr: "unsigned-xdr", idempotencyKey: "key-1" });
+    walletMocks.newIdempotencyKey.mockReset().mockReturnValue("key-1");
     walletMocks.fetchUnsignedXdr.mockReset().mockResolvedValue("unsigned-xdr");
     walletMocks.signXdr.mockReset().mockResolvedValue("signed-xdr");
     walletMocks.submitSignedXdr.mockReset().mockResolvedValue({ hash: "abc123" });
@@ -155,5 +168,92 @@ describe("FeatureFlags loading and error safety state", () => {
 
     expect(await screen.findByText("flag store unavailable")).toBeInTheDocument();
     expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  });
+});
+
+describe("AdminAuthGate fail-closed admin access", () => {
+  const ADMIN_CHILD = "Admin-only panel content";
+
+  beforeEach(() => {
+    window.sessionStorage.clear();
+    adminMocks.getQuickexApiBase.mockReturnValue("http://localhost:4000");
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    window.sessionStorage.clear();
+  });
+
+  it("renders no admin content and asks for a key when none is stored", () => {
+    vi.stubGlobal("fetch", vi.fn());
+
+    render(
+      <AdminAuthGate>
+        <div>{ADMIN_CHILD}</div>
+      </AdminAuthGate>,
+    );
+
+    expect(screen.queryByText(ADMIN_CHILD)).not.toBeInTheDocument();
+    expect(screen.getByPlaceholderText("Paste your admin API key here")).toBeInTheDocument();
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps admin content hidden and clears the key when verification returns 401", async () => {
+    window.sessionStorage.setItem(ADMIN_API_KEY_STORAGE, "stale-key");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response(null, { status: 401 })));
+
+    render(
+      <AdminAuthGate>
+        <div>{ADMIN_CHILD}</div>
+      </AdminAuthGate>,
+    );
+
+    expect(
+      await screen.findByText("That admin API key was rejected. Enter a valid key to continue."),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(ADMIN_CHILD)).not.toBeInTheDocument();
+    expect(window.sessionStorage.getItem(ADMIN_API_KEY_STORAGE)).toBeNull();
+  });
+
+  it("renders admin content only after a successful admin-scoped verification", async () => {
+    window.sessionStorage.setItem(ADMIN_API_KEY_STORAGE, "valid-key");
+    const fetchMock = vi.fn().mockResolvedValue(new Response("[]", { status: 200 }));
+    vi.stubGlobal("fetch", fetchMock);
+
+    render(
+      <AdminAuthGate>
+        <div>{ADMIN_CHILD}</div>
+      </AdminAuthGate>,
+    );
+
+    expect(await screen.findByText(ADMIN_CHILD)).toBeInTheDocument();
+    expect(fetchMock).toHaveBeenCalledWith(
+      "http://localhost:4000/admin/notification-templates",
+      expect.objectContaining({
+        headers: expect.objectContaining({ "X-API-Key": "valid-key" }),
+      }),
+    );
+  });
+
+  it("removes admin content when the session is ended by an admin 403", async () => {
+    window.sessionStorage.setItem(ADMIN_API_KEY_STORAGE, "valid-key");
+    vi.stubGlobal("fetch", vi.fn().mockResolvedValue(new Response("[]", { status: 200 })));
+
+    render(
+      <AdminAuthGate>
+        <div>{ADMIN_CHILD}</div>
+      </AdminAuthGate>,
+    );
+    expect(await screen.findByText(ADMIN_CHILD)).toBeInTheDocument();
+
+    await act(async () => {
+      announceAdminAuthFailed("This admin API key does not have permission for this action.");
+    });
+
+    expect(screen.queryByText(ADMIN_CHILD)).not.toBeInTheDocument();
+    expect(
+      screen.getByText("This admin API key does not have permission for this action."),
+    ).toBeInTheDocument();
+    expect(window.sessionStorage.getItem(ADMIN_API_KEY_STORAGE)).toBeNull();
   });
 });

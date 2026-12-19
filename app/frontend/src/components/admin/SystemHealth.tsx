@@ -4,6 +4,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Activity, DatabaseZap, ShieldAlert } from "lucide-react";
 
 import { getQuickexApiBase } from "@/lib/api";
+import { useAdminAuth } from "@/hooks/useAdminAuth";
 
 type HealthResponse = {
   status: string;
@@ -18,6 +19,7 @@ type FlagHealthResponse = {
 
 export function SystemHealth() {
   const apiBase = useMemo(() => getQuickexApiBase(), []);
+  const { getHeaders, handleAdminResponse } = useAdminAuth();
   const [apiStatus, setApiStatus] = useState("Checking");
   const [uptime, setUptime] = useState("--");
   const [flagStore, setFlagStore] = useState("Checking");
@@ -29,7 +31,10 @@ export function SystemHealth() {
       try {
         const [healthResponse, flagsResponse] = await Promise.all([
           fetch(`${apiBase}/health`, { cache: "no-store" }),
-          fetch(`${apiBase}/admin/feature-flags`, { cache: "no-store" }),
+          fetch(`${apiBase}/admin/feature-flags`, {
+            cache: "no-store",
+            headers: getHeaders(),
+          }),
         ]);
 
         if (!healthResponse.ok) {
@@ -37,6 +42,8 @@ export function SystemHealth() {
         }
 
         const health = (await healthResponse.json()) as HealthResponse;
+        // 401/403 ends the admin session; the gate hides this panel.
+        handleAdminResponse(flagsResponse);
         const flags = flagsResponse.ok
           ? ((await flagsResponse.json()) as FlagHealthResponse)
           : null;
@@ -58,7 +65,7 @@ export function SystemHealth() {
     return () => {
       cancelled = true;
     };
-  }, [apiBase]);
+  }, [apiBase, getHeaders, handleAdminResponse]);
 
   return (
     <div className="bg-card p-6 rounded-lg shadow-sm border border-border">

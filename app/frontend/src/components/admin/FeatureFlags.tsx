@@ -5,7 +5,6 @@ import { AlertTriangle, Search, ShieldCheck } from "lucide-react";
 
 import { getQuickexApiBase } from "@/lib/api";
 import { useAdminAuth } from "@/hooks/useAdminAuth";
-import { AdminKeyPrompt } from "./AdminKeyPrompt";
 
 type Flag = {
   key: string;
@@ -27,7 +26,7 @@ type FlagsResponse = {
 
 export function FeatureFlags() {
   const apiBase = useMemo(() => getQuickexApiBase(), []);
-  const { apiKey, isPrompting, setIsPrompting, saveApiKey, getHeaders } = useAdminAuth();
+  const { getHeaders, handleAdminResponse } = useAdminAuth();
   const [flags, setFlags] = useState<Flag[]>([]);
   const [search, setSearch] = useState("");
   const [source, setSource] = useState("cache");
@@ -48,12 +47,9 @@ export function FeatureFlags() {
           headers: getHeaders(),
         });
         
-        // Handle 401 - prompt for API key
-        if (response.status === 401) {
-          if (!cancelled) {
-            setIsPrompting(true);
-            setLoading(false);
-          }
+        // 401/403 ends the admin session; the gate hides these controls.
+        if (handleAdminResponse(response)) {
+          if (!cancelled) setLoading(false);
           return;
         }
         
@@ -79,7 +75,7 @@ export function FeatureFlags() {
     return () => {
       cancelled = true;
     };
-  }, [apiBase, getHeaders, setIsPrompting]);
+  }, [apiBase, getHeaders, handleAdminResponse]);
 
   const filteredFlags = flags.filter((flag) =>
     `${flag.name} ${flag.description} ${flag.key}`
@@ -104,11 +100,8 @@ export function FeatureFlags() {
         body: JSON.stringify({ [field]: !flag[field] }),
       });
 
-      // Handle 401 - prompt for API key
-      if (response.status === 401) {
+      if (handleAdminResponse(response)) {
         setFlags(flags);
-        setIsPrompting(true);
-        setError("Admin API key expired or invalid. Please provide a new one.");
         return;
       }
 
@@ -136,13 +129,6 @@ export function FeatureFlags() {
 
   return (
     <>
-      {isPrompting && (
-        <AdminKeyPrompt 
-          onKeySubmit={saveApiKey}
-          onClose={() => setIsPrompting(false)}
-        />
-      )}
-      
       <div className="bg-card p-6 rounded-lg shadow-sm border border-border">
         <div className="flex flex-col gap-4 mb-5">
           <div className="flex flex-wrap items-center justify-between gap-3">
