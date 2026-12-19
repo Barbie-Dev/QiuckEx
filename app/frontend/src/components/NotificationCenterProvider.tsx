@@ -7,6 +7,7 @@ import {
   useEffect,
   useMemo,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import {
@@ -18,6 +19,12 @@ import {
   type StoredNotification,
 } from "@/lib/notifications";
 import { resolveAuthenticatedPublicKey } from "@/lib/publicKey";
+import {
+  accountScopedStorageKey,
+  beginAccountRequest,
+  getAccountEpoch,
+  subscribeAccountEpoch,
+} from "@/lib/accountEpoch";
 
 type NotificationCenterContextValue = {
   notifications: StoredNotification[];
@@ -29,11 +36,35 @@ type NotificationCenterContextValue = {
 const NotificationCenterContext =
   createContext<NotificationCenterContextValue | null>(null);
 
+/**
+ * Notifications belong to the active account. The provider is remounted on every
+ * account change (keyed by account epoch), so no notification from the previous
+ * account can remain in state, and in-flight requests from it are discarded.
+ */
 export function NotificationCenterProvider({
   children,
 }: {
   children: ReactNode;
 }) {
+  const epoch = useSyncExternalStore(
+    subscribeAccountEpoch,
+    getAccountEpoch,
+    getAccountEpoch,
+  );
+  return (
+    <NotificationCenterProviderInner key={epoch}>
+      {children}
+    </NotificationCenterProviderInner>
+  );
+}
+
+function NotificationCenterProviderInner({
+  children,
+}: {
+  children: ReactNode;
+}) {
+  // Per-account cache key, so a cached list from one account is never restored for another.
+  const storageKey = accountScopedStorageKey(NOTIFICATION_STORAGE_KEY);
   const [notifications, setNotifications] = useState<StoredNotification[]>(
     [],
   );
@@ -44,14 +75,21 @@ export function NotificationCenterProvider({
     const publicKey = resolveAuthenticatedPublicKey();
     if (!publicKey) return;
 
-    const result = await fetchInAppNotifications(publicKey);
-    setNotifications(result.notifications);
-    setUnreadCount(result.unreadCount);
+    const request = beginAccountRequest();
+    try {
+      const result = await fetchInAppNotifications(publicKey);
+      // Drop responses that arrive after the account changed.
+      if (!request.isCurrent()) return;
+      setNotifications(result.notifications);
+      setUnreadCount(result.unreadCount);
+    } finally {
+      request.finish();
+    }
   }, []);
 
   useEffect(() => {
     try {
-      const storedValue = window.localStorage.getItem(NOTIFICATION_STORAGE_KEY);
+      const storedValue = window.localStorage.getItem(storageKey);
 
       if (storedValue) {
         const parsedValue = JSON.parse(storedValue) as StoredNotification[];
@@ -69,7 +107,7 @@ export function NotificationCenterProvider({
     void refreshFromBackend().catch(() => {
       // The cached notifications are the offline fallback.
     });
-  }, [refreshFromBackend]);
+  }, [refreshFromBackend, storageKey]);
 
   useEffect(() => {
     const interval = window.setInterval(() => {
@@ -84,11 +122,8 @@ export function NotificationCenterProvider({
       return;
     }
 
-    window.localStorage.setItem(
-      NOTIFICATION_STORAGE_KEY,
-      JSON.stringify(notifications),
-    );
-  }, [hasHydrated, notifications]);
+    window.localStorage.setItem(storageKey, JSON.stringify(notifications));
+  }, [hasHydrated, notifications, storageKey]);
 
   const value = useMemo<NotificationCenterContextValue>(
     () => ({

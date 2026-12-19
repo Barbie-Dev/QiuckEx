@@ -1,5 +1,6 @@
 import { getQuickexApiBase } from "@/lib/api";
 import { resolvePublicKey } from "@/lib/publicKey";
+import { beginAccountRequest } from "@/lib/accountEpoch";
 
 /**
  * Activity feed item as displayed in the dashboard.
@@ -156,19 +157,25 @@ export async function fetchActivityFeed(
   cursor?: string,
   publicKey: string = resolvePublicKey(),
 ): Promise<ActivityFeedResponse> {
+  // Aborted on account switch. A response that arrives after the switch is
+  // reported as degraded and never mapped into items for the new account.
+  const request = beginAccountRequest();
   try {
     const url = new URL(`${getQuickexApiBase()}/payments/recent`);
     url.searchParams.set("address", publicKey);
     url.searchParams.set("limit", String(limit));
     if (cursor) url.searchParams.set("cursor", cursor);
 
-    const res = await fetch(url.toString(), { method: "GET" });
+    const res = await fetch(url.toString(), { method: "GET", signal: request.signal });
 
     if (!res.ok) {
       throw new Error("Recent payments are temporarily unavailable.");
     }
 
     const data = (await res.json()) as BackendResponse;
+    if (!request.isCurrent()) {
+      return { items: [], degraded: true, error: "Account changed while loading." };
+    }
     return {
       items: (data.items ?? []).map(mapToActivityItem),
       nextCursor: data.nextCursor,
@@ -180,5 +187,7 @@ export async function fetchActivityFeed(
       degraded: true,
       error: error instanceof Error ? error.message : "Activity feed is unavailable.",
     };
+  } finally {
+    request.finish();
   }
 }
