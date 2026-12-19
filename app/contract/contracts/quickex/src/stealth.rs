@@ -53,14 +53,32 @@ use crate::{
 // Key-derivation helpers
 // ---------------------------------------------------------------------------
 
+/// Fixed domain tag used to separate stealth derivations from other hashes.
+const STEALTH_DOMAIN_TAG: &[u8] = b"quickex:stealth:v2";
+
+/// Fixed domain tag used for nullifier derivation.
+const NULLIFIER_DOMAIN_TAG: &[u8] = b"quickex:nullifier:v1";
+
+/// Build the deployment-scoped domain prefix:
+/// `STEALTH_DOMAIN_TAG || contract_id`.
+fn domain_prefix(env: &Env) -> Bytes {
+    let mut prefix = Bytes::new(env);
+    prefix.append(&Bytes::from_slice(env, STEALTH_DOMAIN_TAG));
+    prefix.append(&env.current_contract_address().to_xdr(env));
+    prefix
+}
+
 /// Derive a 32-byte shared secret from two 32-byte public-key blobs.
 ///
-/// `KDF(a, b) = SHA-256(a || b)`
+/// `KDF(a, b) = SHA-256(domain_prefix || a || b)`
+///
+/// The domain prefix binds the derivation to this contract deployment so that
+/// proofs cannot be replayed across network passphrases or contract upgrades.
 ///
 /// In a production implementation this would be replaced by proper EC scalar
 /// multiplication (e.g. `eph_priv * scan_pub` on secp256k1).
 pub fn derive_shared_secret(env: &Env, key_a: &BytesN<32>, key_b: &BytesN<32>) -> BytesN<32> {
-    let mut payload = Bytes::new(env);
+    let mut payload = domain_prefix(env);
     payload.append(&Bytes::from(key_a.clone()));
     payload.append(&Bytes::from(key_b.clone()));
     env.crypto().sha256(&payload).into()
@@ -68,16 +86,51 @@ pub fn derive_shared_secret(env: &Env, key_a: &BytesN<32>, key_b: &BytesN<32>) -
 
 /// Derive the one-time stealth address from a spend key and a shared secret.
 ///
-/// `stealth = SHA-256(spend_pub || shared_secret)`
+/// `stealth = SHA-256(domain_prefix || spend_pub || shared_secret)`
+///
+/// The domain prefix binds the address to this contract deployment.
 pub fn derive_stealth_address(
     env: &Env,
     spend_pub: &BytesN<32>,
     shared_secret: &BytesN<32>,
 ) -> BytesN<32> {
-    let mut payload = Bytes::new(env);
+    let mut payload = domain_prefix(env);
     payload.append(&Bytes::from(spend_pub.clone()));
     payload.append(&Bytes::from(shared_secret.clone()));
     env.crypto().sha256(&payload).into()
+}
+
+/// Compute the single-use withdrawal nullifier for a stealth escrow.
+///
+/// `nullifier = SHA-256(NULLIFIER_DOMAIN_TAG || contract_id || escrow_id || ephemeral_pubkey)`
+///
+/// `escrow_id` is the stealth address identifying the escrow record.
+pub fn compute_nullifier(
+    env: &Env,
+    escrow_id: &BytesN<32>,
+    ephemeral_pubkey: &BytesN<32>,
+) -> BytesN<32> {
+    let mut payload = Bytes::new(env);
+    payload.append(&Bytes::from_slice(env, NULLIFIER_DOMAIN_TAG));
+    payload.append(&env.current_contract_address().to_xdr(env));
+    payload.append(&Bytes::from(escrow_id.clone()));
+    payload.append(&Bytes::from(ephemeral_pubkey.clone()));
+    env.crypto().sha256(&payload).into()
+}
+
+/// Returns `true` if the given nullifier has already been consumed.
+fn is_nullifier_consumed(env: &Env, nullifier: &BytesN<32>) -> bool {
+    env.storage()
+        .persistent()
+        .get::<_, bool>(&(NULLIFIER_DOMAIN_TAG, nullifier.clone()))
+        .unwrap_or(false)
+}
+
+/// Mark the given nullifier as consumed.
+fn consume_nullifier(env: &Env, nullifier: &BytesN<32>) {
+    env.storage()
+        .persistent()
+        .set(&(NULLIFIER_DOMAIN_TAG, nullifier.clone()), &true);
 }
 
 // ---------------------------------------------------------------------------
@@ -145,6 +198,12 @@ pub fn register_ephemeral_key(
 
     // Reject duplicate stealth addresses (replay protection).
     if get_stealth_escrow(env, &stealth_address).is_some() {
+        return Err(QuickexError::StealthAddressAlreadyUsed);
+    }
+
+    // Reject if the nullifier for this stealth address was already consumed.
+    let nullifier = compute_nullifier(env, &stealth_address, &eph_pub);
+    if is_nullifier_consumed(env, &nullifier) {
         return Err(QuickexError::StealthAddressAlreadyUsed);
     }
 
@@ -230,6 +289,10 @@ pub fn stealth_withdraw(
         return Err(QuickexError::AlreadySpent);
     }
 
+    if matches!(entry.status, EscrowStatus::Disputed | EscrowStatus::Refunded) {
+        return Err(QuickexError::AlreadySpent);
+    }
+
     if entry.expires_at > 0 && env.ledger().timestamp() >= entry.expires_at {
         return Err(QuickexError::EscrowExpired);
     }
@@ -242,9 +305,16 @@ pub fn stealth_withdraw(
         return Err(QuickexError::StealthAddressMismatch);
     }
 
-    // Mark spent before transfer (checks-effects-interactions).
+    // Enforce single-use nullifier (double-spend protection).
+    let nullifier = compute_nullifier(env, &stealth_address, &eph_pub);
+    if is_nullifier_consumed(env, &nullifier) {
+        return Err(QuickexError::AlreadySpent);
+    }
+
+    // Mark spent and consume nullifier before transfer (checks-effects-interactions).
     entry.status = EscrowStatus::Spent;
     put_stealth_escrow(env, &stealth_address, &entry);
+    consume_nullifier(env, &nullifier);
 
     // Transfer funds to recipient.
     let token_client = token::Client::new(env, &entry.token);

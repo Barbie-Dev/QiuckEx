@@ -17,6 +17,8 @@
 //! | [`Paused`](DataKey::Paused) | `bool`       | Global pause flag. When true, critical operations may be blocked. |
 //! | [`PrivacyLevel`](DataKey::PrivacyLevel) | `u32`  | Numeric privacy level per account (0 = off). Used by `enable_privacy`. |
 //! | [`PrivacyHistory`](DataKey::PrivacyHistory) | `Vec<u32>` | Per-account history of privacy level changes (chronological). |
+//! | [`StealthNullifier`](DataKey::StealthNullifier) | `bool` | Persistent nullifier registry marker keyed by `SHA256(domain_prefix || contract_id || escrow_id || ephemeral_pubkey)`. Prevents stealth withdrawal replay. |
+//! | [`AssetCompatibility`](DataKey::AssetCompatibility) | `AssetCompatibility` | Per-token SAC compatibility record (allowlist status, decimals, deposit bounds, fee-exempt flag). |
 //!
 //! ## Related Keys (legacy compatibility)
 //!
@@ -254,6 +256,31 @@ pub enum DataKey {
     AdminSignerApprovalRound(Address),
     /// Stored contract storage schema version (singleton).
     SchemaVersion,
+    /// Persistent nullifier registry marker keyed by the 32-byte nullifier
+    /// (`SHA256(domain_prefix || contract_id || escrow_id || ephemeral_pubkey)`).
+    /// Presence means the stealth withdrawal authorization has been consumed.
+    StealthNullifier(BytesN<32>),
+    /// Per-token SAC compatibility metadata keyed by token address.
+    AssetCompatibility(Address),
+}
+
+/// Per-token SAC compatibility metadata.
+///
+/// Managed via governance and enforced on escrow deposit paths to preserve
+/// `INV-01` (Conservation of Value) and `INV-03` (No Overpayment).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetCompatibility {
+    /// Whether deposits of this asset are currently allowed.
+    pub allowed: bool,
+    /// Expected decimal precision of the asset (e.g. 7 for native XLM SAC).
+    pub decimals: u32,
+    /// Minimum deposit amount accepted for this asset.
+    pub min_deposit: i128,
+    /// Maximum deposit amount accepted for this asset.
+    pub max_deposit: i128,
+    /// Whether the asset is exempt from platform fees.
+    pub fee_exempt: bool,
 }
 
 /// Compact escrow record stored on the hot path.
@@ -909,4 +936,52 @@ pub fn set_schema_version(env: &Env, version: u32) {
     env.storage()
         .persistent()
         .set(&DataKey::ContractVersion, &version);
+}
+
+// -----------------------------------------------------------------------------
+// Stealth nullifier registry helpers (Issue #698)
+// -----------------------------------------------------------------------------
+
+/// Build the storage key for a stealth nullifier marker.
+pub fn nullifier_key(nullifier: &BytesN<32>) -> DataKey {
+    DataKey::StealthNullifier(nullifier.clone())
+}
+
+/// Returns `true` if the given nullifier has already been consumed.
+pub fn is_nullifier_consumed(env: &Env, nullifier: &BytesN<32>) -> bool {
+    let key = nullifier_key(nullifier);
+    let consumed = env.storage().persistent().has(&key);
+    if consumed {
+        set_or_extend_ttl(env, &key, RecordType::StealthEscrow);
+    }
+    consumed
+}
+
+/// Mark a nullifier as consumed, preventing replay of the corresponding
+/// stealth withdrawal authorization.
+pub fn consume_nullifier(env: &Env, nullifier: &BytesN<32>) {
+    let key = nullifier_key(nullifier);
+    env.storage().persistent().set(&key, &true);
+    set_or_extend_ttl(env, &key, RecordType::StealthEscrow);
+}
+
+// -----------------------------------------------------------------------------
+// Asset compatibility metadata helpers (Issue #699)
+// -----------------------------------------------------------------------------
+
+/// Fetch the SAC compatibility record for `token`, if one has been configured.
+pub fn get_asset_compatibility(env: &Env, token: &Address) -> Option<AssetCompatibility> {
+    let key = DataKey::AssetCompatibility(token.clone());
+    let record: Option<AssetCompatibility> = env.storage().persistent().get(&key);
+    if record.is_some() {
+        set_or_extend_ttl(env, &key, RecordType::Escrow);
+    }
+    record
+}
+
+/// Persist the SAC compatibility record for `token`.
+pub fn put_asset_compatibility(env: &Env, token: &Address, record: &AssetCompatibility) {
+    let key = DataKey::AssetCompatibility(token.clone());
+    env.storage().persistent().set(&key, record);
+    set_or_extend_ttl(env, &key, RecordType::Escrow);
 }

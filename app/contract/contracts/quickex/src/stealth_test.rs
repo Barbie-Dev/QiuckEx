@@ -703,3 +703,261 @@ fn test_announce_zero_amount_fails() {
 
     assert_eq!(err, QuickexError::InvalidAmount);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #698: nullifier registry & double-spend protection tests
+// ---------------------------------------------------------------------------
+
+/// Same-escrow replay: after a successful withdrawal, a second withdrawal with
+/// a fresh nonce must fail deterministically (nullifier consumed / AlreadySpent).
+#[test]
+fn test_stealth_withdraw_replay_same_escrow_fails() {
+    let (env, client) = setup();
+    let token = create_test_token(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let amount: i128 = 800;
+
+    let eph_pub: BytesN<32> = BytesN::from_array(&env, &[41u8; 32]);
+    let spend_pub: BytesN<32> = BytesN::from_array(&env, &[42u8; 32]);
+    let stealth_address = compute_stealth_address(&env, &eph_pub, &spend_pub);
+
+    mint(&env, &token, &sender, amount);
+
+    client.register_ephemeral_key(
+        &make_params(
+            sender,
+            token,
+            amount,
+            amount,
+            eph_pub.clone(),
+            spend_pub.clone(),
+            stealth_address.clone(),
+            0,
+        ),
+        &3001,
+        &TEST_VALID_UNTIL,
+    );
+
+    let ok = client.stealth_withdraw(
+        &recipient,
+        &eph_pub,
+        &spend_pub,
+        &stealth_address,
+        &3002,
+        &TEST_VALID_UNTIL,
+    );
+    assert!(ok);
+
+    // Replay with a fresh nonce must be rejected by the nullifier registry.
+    let err = client
+        .try_stealth_withdraw(
+            &recipient,
+            &eph_pub,
+            &spend_pub,
+            &stealth_address,
+            &3003,
+            &TEST_VALID_UNTIL,
+        )
+        .unwrap_err()
+        .unwrap();
+
+    assert_eq!(err, QuickexError::AlreadySpent);
+}
+
+/// Cross-escrow ephemeral key reuse: a proof valid for one escrow must not be
+/// accepted against a different escrow's stealth address.
+#[test]
+fn test_stealth_withdraw_cross_escrow_key_reuse_fails() {
+    let (env, client) = setup();
+    let token = create_test_token(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let amount: i128 = 900;
+
+    let eph_pub: BytesN<32> = BytesN::from_array(&env, &[43u8; 32]);
+    let spend_pub: BytesN<32> = BytesN::from_array(&env, &[44u8; 32]);
+    let stealth_a = compute_stealth_address(&env, &eph_pub, &spend_pub);
+
+    // Second escrow uses a distinct spend key so its stealth address differs.
+    let spend_pub_b: BytesN<32> = BytesN::from_array(&env, &[45u8; 32]);
+    let stealth_b = compute_stealth_address(&env, &eph_pub, &spend_pub_b);
+
+    mint(&env, &token, &sender, amount * 2);
+
+    client.register_ephemeral_key(
+        &make_params(
+            sender.clone(),
+            token.clone(),
+            amount,
+            amount,
+            eph_pub.clone(),
+            spend_pub.clone(),
+            stealth_a.clone(),
+            0,
+        ),
+        &3101,
+        &TEST_VALID_UNTIL,
+    );
+
+    client.register_ephemeral_key(
+        &make_params(
+            sender,
+            token,
+            amount,
+            amount,
+            eph_pub.clone(),
+            spend_pub_b.clone(),
+            stealth_b.clone(),
+            0,
+        ),
+        &3102,
+        &TEST_VALID_UNTIL,
+    );
+
+    // Attempt to withdraw escrow B using escrow A's spend key / proof.
+    let err = client
+        .try_stealth_withdraw(
+            &recipient,
+            &eph_pub,
+            &spend_pub,
+            &stealth_b,
+            &3103,
+            &TEST_VALID_UNTIL,
+        )
+        .unwrap_err()
+        .unwrap();
+
+    assert_eq!(err, QuickexError::StealthAddressMismatch);
+}
+
+/// Cross-contract domain separation: stealth addresses derived under two
+/// different contract deployments must differ, and a proof from contract A
+/// must not verify under contract B.
+#[test]
+fn test_stealth_cross_contract_domain_separation() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_a = env.register(QuickexContract, ());
+    let contract_b = env.register(QuickexContract, ());
+    let client_a = QuickexContractClient::new(&env, &contract_a);
+    let client_b = QuickexContractClient::new(&env, &contract_b);
+
+    let token = create_test_token(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let amount: i128 = 1_000;
+
+    let eph_pub: BytesN<32> = BytesN::from_array(&env, &[46u8; 32]);
+    let spend_pub: BytesN<32> = BytesN::from_array(&env, &[47u8; 32]);
+
+    // Derive the stealth address in the context of each contract deployment.
+    let stealth_a = contract_a.as_contract(&env, || {
+        compute_stealth_address(&env, &eph_pub, &spend_pub)
+    });
+    let stealth_b = contract_b.as_contract(&env, || {
+        compute_stealth_address(&env, &eph_pub, &spend_pub)
+    });
+
+    assert_ne!(
+        stealth_a, stealth_b,
+        "stealth derivation must be domain-separated per contract"
+    );
+
+    mint(&env, &token, &sender, amount);
+
+    client_a.register_ephemeral_key(
+        &make_params(
+            sender,
+            token,
+            amount,
+            amount,
+            eph_pub.clone(),
+            spend_pub.clone(),
+            stealth_a.clone(),
+            0,
+        ),
+        &3201,
+        &TEST_VALID_UNTIL,
+    );
+
+    // A proof derived for contract A must not withdraw under contract B.
+    let err = client_b
+        .try_stealth_withdraw(
+            &recipient,
+            &eph_pub,
+            &spend_pub,
+            &stealth_a,
+            &3202,
+            &TEST_VALID_UNTIL,
+        )
+        .unwrap_err()
+        .unwrap();
+
+    assert_eq!(err, QuickexError::StealthAddressMismatch);
+}
+
+/// Post-refund stealth claim: once an escrow has been refunded (terminal
+/// state), a stealth withdrawal attempt must fail.
+#[test]
+fn test_stealth_withdraw_after_refund_fails() {
+    let (env, client) = setup();
+    let token = create_test_token(&env);
+    let sender = Address::generate(&env);
+    let recipient = Address::generate(&env);
+    let amount: i128 = 1_100;
+
+    let eph_pub: BytesN<32> = BytesN::from_array(&env, &[48u8; 32]);
+    let spend_pub: BytesN<32> = BytesN::from_array(&env, &[49u8; 32]);
+    let stealth_address = compute_stealth_address(&env, &eph_pub, &spend_pub);
+
+    mint(&env, &token, &sender, amount);
+
+    client.announce_stealth_payment(
+        &make_params(
+            sender.clone(),
+            token.clone(),
+            amount,
+            amount,
+            eph_pub.clone(),
+            spend_pub.clone(),
+            stealth_address.clone(),
+            100,
+        ),
+        &3301,
+        &TEST_VALID_UNTIL,
+    );
+
+    env.ledger().with_mut(|l| l.timestamp += 200);
+
+    client.revoke_stealth_payment(&sender, &stealth_address, &3302, &TEST_VALID_UNTIL);
+
+    assert_eq!(
+        client.get_stealth_status(&stealth_address),
+        Some(EscrowStatus::Refunded)
+    );
+
+    let err = client
+        .try_stealth_withdraw(
+            &recipient,
+            &eph_pub,
+            &spend_pub,
+            &stealth_address,
+            &3303,
+            &TEST_VALID_UNTIL,
+        )
+        .unwrap_err()
+        .unwrap();
+
+    assert!(
+        matches!(
+            err,
+            QuickexError::AlreadySpent
+                | QuickexError::EscrowExpired
+                | QuickexError::InvalidState
+        ),
+        "unexpected error after refund: {:?}",
+        err
+    );
+}

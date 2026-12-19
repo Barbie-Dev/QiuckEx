@@ -68,15 +68,21 @@ use crate::{
     escrow_id, events, fee_router, hook,
     nonce::{self, ActionType},
     storage::{
-        count_dispute_votes, extend_escrow_storage_ttl, get_dispute_vote, get_escrow,
-        get_escrow_id_mapping, has_dispute_vote, has_escrow, put_dispute_vote, put_escrow,
-        put_escrow_id_mapping, remove_escrow,
+        count_dispute_votes, extend_escrow_storage_ttl, get_asset_compatibility, get_dispute_vote,
+        get_escrow, get_escrow_id_mapping, has_dispute_vote, has_escrow, put_dispute_vote,
+        put_escrow, put_escrow_id_mapping, remove_escrow,
     },
     types::{
-        DisputeVote, EscrowEntry, EscrowStatus, HookEventKind, RefundEligibility,
-        RefundEligibilityReason, Role,
+        AssetCompatibility, DisputeVote, EscrowEntry, EscrowStatus, HookEventKind,
+        RefundEligibility, RefundEligibilityReason, Role,
     },
 };
+
+/// Maximum supported decimal precision for SAC assets.
+pub const MAX_ASSET_DECIMALS: u32 = 18;
+/// Minimum supported decimal precision for SAC assets.
+pub const MIN_ASSET_DECIMALS: u32 = 0;
+=======
 
 // ---------------------------------------------------------------------------
 // Helpers
@@ -102,6 +108,67 @@ fn is_expired(env: &Env, entry: &EscrowEntry) -> bool {
 /// A non-expiring escrow (`expires_at == 0`) is always within its window.
 fn is_within_window(env: &Env, entry: &EscrowEntry) -> bool {
     !is_expired(env, entry)
+}
+
+/// Validates the asset against the SAC compatibility matrix and enforces
+/// per-asset deposit bounds.
+///
+/// Returns the compatibility record on success. Rejects assets that are not
+/// registered, disabled, have out-of-range decimal precision, or whose deposit
+/// amount falls outside the configured `[min_deposit, max_deposit]` bounds.
+fn validate_asset_compatibility(
+    env: &Env,
+    token: &Address,
+    amount_paid: i128,
+) -> Result<AssetCompatibility, QuickexError> {
+    let compat = get_asset_compatibility(env, token).ok_or(QuickexError::UnsupportedAsset)?;
+
+    if !compat.allowed {
+        return Err(QuickexError::AssetNotAllowed);
+    }
+
+    if compat.decimals < MIN_ASSET_DECIMALS || compat.decimals > MAX_ASSET_DECIMALS {
+        return Err(QuickexError::UnsupportedAsset);
+    }
+
+    if compat.min_deposit > 0 && amount_paid < compat.min_deposit {
+        return Err(QuickexError::InvalidAmount);
+    }
+
+    if compat.max_deposit > 0 && amount_paid > compat.max_deposit {
+        return Err(QuickexError::InvalidAmount);
+    }
+
+    Ok(compat)
+}
+
+/// Performs a token transfer from `from` to the contract while verifying that
+/// the contract's balance delta equals `amount` (rejecting fee-on-transfer or
+/// rebasing tokens unless the asset is marked `fee_exempt`).
+///
+/// Enforces INV-01 (Conservation of Value): if the received delta differs from
+/// `amount` and the asset is not fee-exempt, the deposit is rejected before any
+/// state is persisted.
+fn transfer_and_verify(
+    env: &Env,
+    token_client: &token::Client,
+    from: &Address,
+    amount: i128,
+    compat: &AssetCompatibility,
+) -> Result<(), QuickexError> {
+    let contract = env.current_contract_address();
+    let balance_before = token_client.balance(&contract);
+
+    token_client.transfer(from, &contract, &amount);
+
+    let balance_after = token_client.balance(&contract);
+    let delta = balance_after.saturating_sub(balance_before);
+
+    if delta != amount && !compat.fee_exempt {
+        return Err(QuickexError::FeeOnTransferNotSupported);
+    }
+
+    Ok(())
 }
 
 /// Validates and computes `expires_at` from `timeout_secs`.
@@ -177,6 +244,10 @@ pub fn deposit(
     // INV-3: validated, overflow-safe expiry computation
     let expires_at = compute_expires_at(env, timeout_secs)?;
 
+    // SAC compatibility matrix: validate asset + per-asset deposit bounds
+    // before any state mutation.
+    let compat = validate_asset_compatibility(env, &token, amount)?;
+
     // Issue #304: deterministic escrow id over the full creation payload.
     // If an identical request has already been recorded, return the
     // existing commitment instead of creating a duplicate escrow.
@@ -204,8 +275,9 @@ pub fn deposit(
         }
     }
     // Atomicity: perform the token transfer BEFORE any storage write so a
-    // failed transfer leaves no escrow entry or id mapping behind.
-    token_client.transfer(&owner, env.current_contract_address(), &amount);
+    // failed transfer leaves no escrow entry or id mapping behind. Also verify
+    // the received balance delta to reject fee-on-transfer tokens (INV-01).
+    transfer_and_verify(env, &token_client, &owner, amount, &compat)?;
 
     let entry = EscrowEntry {
         token, // moved
@@ -299,6 +371,10 @@ pub fn deposit_with_commitment(
     // INV-3: validated, overflow-safe expiry computation
     let expires_at = compute_expires_at(env, timeout_secs)?;
 
+    // SAC compatibility matrix: validate asset + per-asset deposit bounds
+    // before any state mutation.
+    let compat = validate_asset_compatibility(env, &token, amount)?;
+
     // optimized: convert commitment once, move args into entry
     let commitment_bytes: Bytes = commitment.clone().into();
     if has_escrow(env, &commitment_bytes) {
@@ -306,7 +382,7 @@ pub fn deposit_with_commitment(
     }
 
     let token_client = token::Client::new(env, &token);
-    token_client.transfer(&from, env.current_contract_address(), &amount);
+    transfer_and_verify(env, &token_client, &from, amount, &compat)?;
 
     let now = env.ledger().timestamp();
 
@@ -409,6 +485,10 @@ pub fn deposit_partial(
     // INV-3: validated, overflow-safe expiry computation
     let expires_at = compute_expires_at(env, timeout_secs)?;
 
+    // SAC compatibility matrix: validate asset + per-asset deposit bounds
+    // before any state mutation.
+    let compat = validate_asset_compatibility(env, &token, initial_payment)?;
+
     let commitment = commitment::create_amount_commitment(env, owner.clone(), amount_due, salt)?;
     let now = env.ledger().timestamp();
 
@@ -416,7 +496,8 @@ pub fn deposit_partial(
     let commitment_bytes: Bytes = commitment.clone().into();
 
     // Atomicity: transfer first so a failed transfer leaves no escrow entry.
-    token_client.transfer(&owner, env.current_contract_address(), &initial_payment);
+    // Also verify the received balance delta to reject fee-on-transfer tokens.
+    transfer_and_verify(env, &token_client, &owner, initial_payment, &compat)?;
 
     let entry = EscrowEntry {
         token, // moved
@@ -528,9 +609,14 @@ pub fn partial_payment(
         .checked_add(payment_amount)
         .ok_or(QuickexError::Overflow)?;
 
-    // Transfer payment to contract (before mutating state for atomicity)
+    // SAC compatibility matrix: validate asset + per-asset deposit bounds
+    // before any state mutation.
+    let compat = validate_asset_compatibility(env, &entry.token, payment_amount)?;
+
+    // Transfer payment to contract (before mutating state for atomicity),
+    // verifying the received balance delta to reject fee-on-transfer tokens.
     let token_client = token::Client::new(env, &entry.token);
-    token_client.transfer(&payer, env.current_contract_address(), &payment_amount);
+    transfer_and_verify(env, &token_client, &payer, payment_amount, &compat)?;
 
     // Update amount_paid
     entry.amount_paid = new_amount_paid;
@@ -1650,4 +1736,45 @@ pub fn get_dispute_evidence(
 ) -> Option<crate::types::DisputeEvidence> {
     let commitment_bytes: Bytes = commitment.into();
     storage::get_dispute_evidence(env, &commitment_bytes, &evidence_hash)
+}
+
+// ---------------------------------------------------------------------------
+// SAC asset compatibility matrix management (governance-gated)
+// ---------------------------------------------------------------------------
+
+/// Register or update an asset's SAC compatibility record.
+///
+/// Governance-gated: only an admin can call this. Controls the allowlist flag,
+/// decimal precision, per-asset deposit bounds, and fee-exempt status.
+pub fn set_asset_compatibility(
+    env: &Env,
+    caller: Address,
+    token: Address,
+    compat: AssetCompatibility,
+) -> Result<(), QuickexError> {
+    caller.require_auth();
+    admin::require_admin(env, &caller)?;
+
+    if compat.decimals < MIN_ASSET_DECIMALS || compat.decimals > MAX_ASSET_DECIMALS {
+        return Err(QuickexError::UnsupportedAsset);
+    }
+
+    if compat.min_deposit < 0 || compat.max_deposit < 0 {
+        return Err(QuickexError::InvalidAmount);
+    }
+
+    if compat.max_deposit > 0 && compat.min_deposit > compat.max_deposit {
+        return Err(QuickexError::InvalidAmount);
+    }
+
+    storage::put_asset_compatibility(env, &token, &compat);
+    Ok(())
+}
+
+/// Read an asset's SAC compatibility record, if registered.
+pub fn get_asset_compatibility_record(
+    env: &Env,
+    token: Address,
+) -> Option<AssetCompatibility> {
+    get_asset_compatibility(env, &token)
 }
