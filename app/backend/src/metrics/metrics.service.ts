@@ -60,6 +60,9 @@ export class MetricsService implements OnModuleInit {
   private retentionSweepRecordsTotal: client.Counter<string>;
   private retentionRecordsDue: client.Gauge<string>;
   private retentionSweepDuration: client.Histogram<string>;
+  // Scheduled-job coordination across replicas
+  private cronLockAcquiredTotal: client.Counter<string>;
+  private cronLockSkippedTotal: client.Counter<string>;
   private initialized = false;
 
   onModuleInit() {
@@ -437,6 +440,18 @@ export class MetricsService implements OnModuleInit {
       this.register.registerMetric(this.retentionSweepRecordsTotal);
       this.register.registerMetric(this.retentionRecordsDue);
       this.register.registerMetric(this.retentionSweepDuration);
+      this.cronLockAcquiredTotal = new client.Counter({
+        name: "cron_lock_acquired_total",
+        help: "Scheduled job runs that acquired the cross-replica lock",
+        labelNames: ["job"],
+      });
+      this.cronLockSkippedTotal = new client.Counter({
+        name: "cron_lock_skipped_total",
+        help: "Scheduled job ticks skipped because another replica owns the tick or coordination is unavailable",
+        labelNames: ["job"],
+      });
+      this.register.registerMetric(this.cronLockAcquiredTotal);
+      this.register.registerMetric(this.cronLockSkippedTotal);
 
       this.initialized = true;
     } catch {
@@ -946,6 +961,17 @@ export class MetricsService implements OnModuleInit {
     if (!this.initialized || !this.retentionRecordsDue) return;
     try {
       this.retentionRecordsDue.labels(category).set(count);
+    } catch {}
+  }
+
+  recordCronLock(job: string, outcome: "acquired" | "skipped") {
+    if (!this.initialized) return;
+    try {
+      if (outcome === "acquired") {
+        this.cronLockAcquiredTotal?.labels(job).inc();
+      } else {
+        this.cronLockSkippedTotal?.labels(job).inc();
+      }
     } catch {}
   }
 

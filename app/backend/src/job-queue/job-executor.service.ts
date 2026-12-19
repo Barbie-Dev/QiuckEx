@@ -15,6 +15,7 @@ import { CancellationStore } from './cancellation-token';
 import { JobQueueMetricsService } from './job-queue-metrics.service';
 import { JobIdempotencyService } from './job-idempotency.service';
 import { Job, JobStatus, RetryPolicy } from './types';
+import { DistributedCronLock } from '../common/locks';
 
 /**
  * Job Executor Service
@@ -84,6 +85,7 @@ export class JobExecutor implements OnModuleInit {
    * **Validates: Requirements 4.6, 12.4**
    */
   @Cron(CronExpression.EVERY_10_SECONDS)
+  @DistributedCronLock({ windowMs: 10000 })
   async processDueJobs(): Promise<void> {
     // Prevent concurrent execution of the same cron job
     if (this.isProcessing) {

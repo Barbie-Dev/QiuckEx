@@ -46,6 +46,7 @@ import { InAppNotificationRepository } from "./in-app-notification.repository";
 import { TemplateVersionService } from "./template-versioning/template-version.service";
 import { evaluateNotificationPreference } from "./utils/preference-evaluator";
 import type { NotificationSuppressionReason } from "./utils/preference-evaluator";
+import { DistributedCronLock } from '../common/locks';
 
 const MAX_ATTEMPTS = 3;
 
@@ -529,6 +530,7 @@ export class NotificationService implements OnModuleInit {
   // ---------------------------------------------------------------------------
 
   @Cron(CronExpression.EVERY_30_MINUTES)
+  @DistributedCronLock({ windowMs: 1800000 })
   async retryFailedNotifications(): Promise<void> {
     const retries = await this.logRepo.getPendingRetries(MAX_ATTEMPTS);
 

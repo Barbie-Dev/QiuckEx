@@ -6,6 +6,7 @@ import { SupabaseService } from '../supabase/supabase.service';
 import { EventEmitter2 } from '@nestjs/event-emitter';
 import { AuditService } from '../audit/audit.service';
 import { MetricsService } from '../metrics/metrics.service';
+import { DistributedCronLock } from '../common/locks';
 
 @Injectable()
 export class PaymentLinkExpiryService {
@@ -20,6 +21,7 @@ export class PaymentLinkExpiryService {
 
   // Run every 5 minutes to sweep expired open links. Idempotent by design.
   @Cron(CronExpression.EVERY_5_MINUTES, { name: 'payment-link-expiry-sweep', timeZone: 'UTC' })
+  @DistributedCronLock({ windowMs: 300000 })
   async handleCron(): Promise<void> {
     const runId = uuidv4();
     try {

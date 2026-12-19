@@ -19,6 +19,7 @@ import {
   PaymentLink,
   PaymentLinkStatus,
 } from './types/auto-match.types';
+import { DistributedCronLock } from '../common/locks';
 
 /**
  * Minimum confidence (0–100) required to auto-apply a match.
@@ -108,6 +109,7 @@ export class AutoMatchService {
     name: 'auto-match-cycle',
     timeZone: 'UTC',
   })
+  @DistributedCronLock({ windowMs: 60000 })
   async handleCron(): Promise<void> {
     if (this.isRunning) {
       this.logger.warn('Auto-match tick skipped — previous cycle still in progress');
