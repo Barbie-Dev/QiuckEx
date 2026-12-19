@@ -1,4 +1,4 @@
-import { Injectable, Logger } from "@nestjs/common";
+import { Injectable, Logger, Optional } from "@nestjs/common";
 import { HorizonService } from "../transactions/horizon.service";
 import {
 	ASSETS_REQUIRING_MEMO,
@@ -13,7 +13,14 @@ import {
 	EXTERNAL_BLOCKLIST_SOURCES,
 	ACCOUNT_AGE_THRESHOLDS,
 	FREQUENCY_THRESHOLD,
+	SCAM_RULES_VERSION,
 } from "./constants/scam-rules.constants";
+import {
+	applyAllowlistOverrides,
+	calculateConfidence,
+	uniqueRuleIds,
+} from "./scam-scoring";
+import { ScamAlertOverrideService } from "./overrides/scam-alert-override.service";
 import type {
 	PaymentLinkData,
 	ScanResult,
@@ -21,6 +28,20 @@ import type {
 } from "./types/scam-alert.types";
 
 type ScamRule = (linkData: PaymentLinkData) => Promise<ScamAlert[]>;
+
+/** Rule evaluation is deterministic for the same input, so it is cached briefly. */
+export const SCORING_CACHE_TTL_MS = 60_000;
+const SCORING_CACHE_MAX_ENTRIES = 500;
+
+function scoringCacheKey(linkData: PaymentLinkData): string {
+	return JSON.stringify([
+		SCAM_RULES_VERSION,
+		String(linkData.assetCode ?? "").toUpperCase(),
+		linkData.amount,
+		linkData.memo ?? null,
+		linkData.recipientAddress ?? null,
+	]);
+}
 
 @Injectable()
 export class ScamAlertsService {
@@ -34,7 +55,14 @@ export class ScamAlertsService {
 	private readonly accountAgeCache = new Map<string, { isRecent: boolean; timestamp: number }>();
 	private readonly accountAgeCacheTtl = 10 * 60 * 1000; // 10 minutes
 
-	constructor(private readonly horizonService: HorizonService) {}
+	// Rule results for identical inputs, cached for SCORING_CACHE_TTL_MS. Allowlist overrides are
+	// applied after this cache, so an override takes effect on the next scan.
+	private readonly scoringCache = new Map<string, { alerts: ScamAlert[]; expiresAt: number }>();
+
+	constructor(
+		private readonly horizonService: HorizonService,
+		@Optional() private readonly overrides?: ScamAlertOverrideService,
+	) {}
 
 	/**
 	 * List of active scam detection rules
@@ -57,18 +85,14 @@ export class ScamAlertsService {
 	async scanLink(linkData: PaymentLinkData): Promise<ScanResult> {
 		this.logger.log(`Scanning link: ${JSON.stringify(linkData)}`);
 
-		const alerts: ScamAlert[] = []; // Changed from 'let' to 'const' as it's not reassigned
+		const ruleAlerts = await this.evaluateRules(linkData);
 
-		// Execute rule engine
-		for (const rule of this.rules) {
-			try {
-				const ruleAlerts = await rule(linkData);
-				alerts.push(...ruleAlerts);
-			} catch (error) {
-				this.logger.warn(`Error in scam rule: ${error.message}`);
-				// Continue with other rules even if one fails
-			}
-		}
+		// Overrides are checked on every scan (cached in the override service), so they apply immediately.
+		const activeOverrides =
+			linkData.recipientAddress && this.overrides
+				? await this.overrides.activeOverridesFor(linkData.recipientAddress)
+				: [];
+		const { alerts, overrideId } = applyAllowlistOverrides(ruleAlerts, activeOverrides);
 
 		// Calculate severity counts
 		const counts = this.calculateSeverityCounts(alerts);
@@ -88,7 +112,42 @@ export class ScamAlertsService {
 			riskScore,
 			alerts,
 			...counts,
+			ruleVersion: SCAM_RULES_VERSION,
+			matchedRuleIds: uniqueRuleIds(alerts),
+			confidenceScore: calculateConfidence(alerts),
+			overrideId,
 		};
+	}
+
+	/**
+	 * Run every rule in fixed order. Results are cached per normalized input; a rule that
+	 * throws is skipped, and the other rules still run.
+	 */
+	private async evaluateRules(linkData: PaymentLinkData): Promise<ScamAlert[]> {
+		const key = scoringCacheKey(linkData);
+		const now = Date.now();
+		const cached = this.scoringCache.get(key);
+		if (cached && cached.expiresAt > now) {
+			return cached.alerts.map((alert) => ({ ...alert }));
+		}
+
+		const alerts: ScamAlert[] = [];
+		for (const rule of this.rules) {
+			try {
+				const ruleAlerts = await rule(linkData);
+				alerts.push(...ruleAlerts);
+			} catch (error) {
+				this.logger.warn(`Error in scam rule: ${error.message}`);
+				// Continue with other rules even if one fails
+			}
+		}
+
+		if (this.scoringCache.size >= SCORING_CACHE_MAX_ENTRIES) {
+			const oldest = this.scoringCache.keys().next().value;
+			if (oldest !== undefined) this.scoringCache.delete(oldest);
+		}
+		this.scoringCache.set(key, { alerts, expiresAt: now + SCORING_CACHE_TTL_MS });
+		return alerts.map((alert) => ({ ...alert }));
 	}
 
 	/**
