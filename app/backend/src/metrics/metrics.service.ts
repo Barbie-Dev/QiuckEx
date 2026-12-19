@@ -53,6 +53,13 @@ export class MetricsService implements OnModuleInit {
   // Blue-green traffic switch outcomes (#562)
   private blueGreenSwitchTotal: client.Counter<string>;
   private blueGreenActiveSlot: client.Gauge<string>;
+  // Privacy: deletion requests, proof verification, retention sweeps
+  private deletionRequestsTotal: client.Counter<string>;
+  private deletionProofFailuresTotal: client.Counter<string>;
+  private deletionRequestPhaseDuration: client.Histogram<string>;
+  private retentionSweepRecordsTotal: client.Counter<string>;
+  private retentionRecordsDue: client.Gauge<string>;
+  private retentionSweepDuration: client.Histogram<string>;
   private initialized = false;
 
   onModuleInit() {
@@ -390,6 +397,46 @@ export class MetricsService implements OnModuleInit {
       this.register.registerMetric(this.testnetFixtureDuration);
       this.register.registerMetric(this.blueGreenSwitchTotal);
       this.register.registerMetric(this.blueGreenActiveSlot);
+
+      this.deletionRequestsTotal = new client.Counter({
+        name: "privacy_deletion_requests_total",
+        help: "Deletion requests by status and proof source",
+        labelNames: ["status", "source"],
+      });
+      this.deletionProofFailuresTotal = new client.Counter({
+        name: "privacy_deletion_proof_failures_total",
+        help: "Rejected proof-of-control checks by bounded reason",
+        labelNames: ["reason"],
+      });
+      this.deletionRequestPhaseDuration = new client.Histogram({
+        name: "privacy_deletion_request_phase_seconds",
+        help: "Duration of deletion request phases",
+        labelNames: ["phase"],
+        buckets: [0.005, 0.025, 0.1, 0.5, 1, 2.5, 5],
+      });
+      this.retentionSweepRecordsTotal = new client.Counter({
+        name: "privacy_retention_sweep_records_total",
+        help: "Retention sweep record outcomes per category",
+        labelNames: ["category", "method", "outcome"],
+      });
+      this.retentionRecordsDue = new client.Gauge({
+        name: "privacy_retention_records_due",
+        help: "Records due for deletion in the last sweep planning, per category",
+        labelNames: ["category"],
+      });
+      this.retentionSweepDuration = new client.Histogram({
+        name: "privacy_retention_sweep_seconds",
+        help: "Duration of retention sweeps by mode",
+        labelNames: ["mode"],
+        buckets: [0.05, 0.25, 1, 5, 15, 60, 300],
+      });
+
+      this.register.registerMetric(this.deletionRequestsTotal);
+      this.register.registerMetric(this.deletionProofFailuresTotal);
+      this.register.registerMetric(this.deletionRequestPhaseDuration);
+      this.register.registerMetric(this.retentionSweepRecordsTotal);
+      this.register.registerMetric(this.retentionRecordsDue);
+      this.register.registerMetric(this.retentionSweepDuration);
 
       this.initialized = true;
     } catch {
@@ -863,6 +910,50 @@ export class MetricsService implements OnModuleInit {
         this.blueGreenActiveSlot.labels(slot).set(slot === activeSlot ? 1 : 0);
       }
     } catch (error) {}
+  }
+
+  // Privacy: deletion requests and retention sweeps
+
+  recordDeletionRequest(status: string, source: string) {
+    if (!this.initialized || !this.deletionRequestsTotal) return;
+    try {
+      this.deletionRequestsTotal.labels(status, source).inc();
+    } catch {}
+  }
+
+  recordDeletionProofFailure(reason: "unknown" | "expired" | "invalid_signature") {
+    if (!this.initialized || !this.deletionProofFailuresTotal) return;
+    try {
+      this.deletionProofFailuresTotal.labels(reason).inc();
+    } catch {}
+  }
+
+  observeDeletionRequestPhase(phase: string, seconds: number) {
+    if (!this.initialized || !this.deletionRequestPhaseDuration) return;
+    try {
+      this.deletionRequestPhaseDuration.labels(phase).observe(seconds);
+    } catch {}
+  }
+
+  recordRetentionSweepRecord(category: string, method: string, outcome: string) {
+    if (!this.initialized || !this.retentionSweepRecordsTotal) return;
+    try {
+      this.retentionSweepRecordsTotal.labels(category, method, outcome).inc();
+    } catch {}
+  }
+
+  setRetentionRecordsDue(category: string, count: number) {
+    if (!this.initialized || !this.retentionRecordsDue) return;
+    try {
+      this.retentionRecordsDue.labels(category).set(count);
+    } catch {}
+  }
+
+  observeRetentionSweepDuration(mode: string, seconds: number) {
+    if (!this.initialized || !this.retentionSweepDuration) return;
+    try {
+      this.retentionSweepDuration.labels(mode).observe(seconds);
+    } catch {}
   }
 }
 

@@ -4,7 +4,9 @@ import {
   Headers,
   HttpCode,
   HttpStatus,
+  Param,
   Post,
+  Query,
   Req,
   UseGuards,
   UsePipes,
@@ -17,6 +19,7 @@ import { ApiKeyGuard } from "../auth/guards/api-key.guard";
 import { RequireScopes } from "../auth/decorators/require-scopes.decorator";
 import { RateLimitGroupTag } from "../auth/decorators/rate-limit-group.decorator";
 import { RetentionService } from "./retention/retention.service";
+import { DeletionExecutorService } from "./deletion-requests/deletion-executor.service";
 
 class RetentionSweepDto {
   apply?: boolean;
@@ -43,7 +46,10 @@ function actorOf(request: ApiKeyRequest): string {
 @RateLimitGroupTag("authenticated")
 @Controller("admin/privacy")
 export class AdminPrivacyController {
-  constructor(private readonly retentionService: RetentionService) {}
+  constructor(
+    private readonly retentionService: RetentionService,
+    private readonly deletionExecutor: DeletionExecutorService,
+  ) {}
 
   @Post("retention/sweep")
   @HttpCode(HttpStatus.OK)
@@ -60,20 +66,48 @@ export class AdminPrivacyController {
       "`apply: true` executes deletions idempotently per record and stops the run if a dependency fails, " +
       "so a partial run is never reported as completed.",
   })
-  @ApiResponse({ status: 200, description: "Sweep run result (planned, failed, completed)" })
+  @ApiResponse({
+    status: 200,
+    description: "Sweep run result (planned, diffReport, failed, completed). dryRun=true mutates nothing.",
+  })
   @ApiResponse({ status: 403, description: "RETENTION_SWEEP_DISABLED or missing admin scope" })
   async sweep(
     @Body() body: RetentionSweepDto,
     @Req() request: ApiKeyRequest,
+    @Query("dryRun") dryRun?: string,
     @Headers("idempotency-key") idempotencyKey?: string,
     @Headers("x-correlation-id") correlationId?: string,
   ) {
+    // dryRun=true always wins over apply: true, so a dry-run request can never delete.
     return this.retentionService.sweep({
-      apply: body.apply === true,
+      apply: body.apply === true && dryRun !== "true",
       actor: actorOf(request),
       idempotencyKey: idempotencyKey ?? null,
       correlationId,
       batchSize: body.batchSize,
+    });
+  }
+
+  @Post("deletion-requests/:id/execute")
+  @HttpCode(HttpStatus.OK)
+  @ApiOperation({
+    summary: "Execute a deletion request after its cooling-off window",
+    description:
+      "Runs the ordered, idempotent PII cascade. Rejected while cooling-off is open or if the request was cancelled. " +
+      "A failed cascade leaves the request in `executing`; retry with the same id.",
+  })
+  @ApiResponse({ status: 200, description: "Execution result (steps with affected row counts)" })
+  @ApiResponse({ status: 409, description: "DELETION_HOLD_ACTIVE (cooling-off open) or DELETION_NOT_CANCELLABLE" })
+  @ApiResponse({ status: 503, description: "RETENTION_STORE_UNAVAILABLE: cascade incomplete, retry" })
+  async executeDeletion(
+    @Param("id") id: string,
+    @Req() request: ApiKeyRequest,
+    @Headers("x-correlation-id") correlationId?: string,
+  ) {
+    return this.deletionExecutor.execute({
+      requestId: id,
+      actor: actorOf(request),
+      correlationId,
     });
   }
 }
