@@ -18,6 +18,11 @@ soroban-sdk = "29"
 soroban-sdk = { version = "29", features = ["testutils"] }
 proptest = { version = "1.5.0", default-features = false, features = ["std"] }
 
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+arithmetic_side_effects = "deny"
+
 [profile.release]
 opt-level = "z"
 overflow-checks = true
@@ -35,4 +40,3 @@ opt-level = 1
 [profile.test]
 opt-level = 0
 debug = true
-
