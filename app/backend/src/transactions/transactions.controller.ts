@@ -1,7 +1,10 @@
 import {
+  BadRequestException,
   Body,
   Controller,
+  ForbiddenException,
   Get,
+  GoneException,
   HttpCode,
   HttpStatus,
   Logger,
@@ -15,6 +18,7 @@ import {
 } from "@nestjs/common";
 import { ApiOperation, ApiResponse, ApiTags, ApiHeader } from "@nestjs/swagger";
 import type { Request, Response } from "express";
+import { Networks, TransactionBuilder } from "@stellar/stellar-sdk";
 
 import {
   GetTransactionsQueryDto,
@@ -30,6 +34,16 @@ import { ComposeTransactionDto, SimulateOperationDto, SubmitSignedTransactionDto
 import { TransactionsService } from "./transaction.service";
 import { ContractMethodAllowlistGuard } from "../contracts/contract-method-allowlist.guard";
 import { SentryTracingService } from "../sentry/sentry-tracing.service";
+
+const MAX_XDR_BYTES = 100_000;
+const MAX_FEE_STROOPS = 10_000_000n;
+const ALLOWED_OPERATION_TYPES = new Set([
+  "payment",
+  "pathPaymentStrictReceive",
+  "pathPaymentStrictSend",
+  "invokeHostFunction",
+  "changeTrust",
+]);
 
 function correlationIdOf(req: Request): string | undefined {
   return (req as unknown as Record<string, unknown>)["correlationId"] as
@@ -99,6 +113,76 @@ export class TransactionsController {
     const result = await compute();
     this.etagCache.set(route, etag, result);
     return { ...result, correlationId: correlationIdOf(req) };
+  }
+
+  /**
+   * Enforce strict XDR policy before relaying a signed envelope to Horizon:
+   * byte-size + envelope-version limits, network passphrase match, operation
+   * allowlist (with QUICKEX_CONTRACT_ID scoping for invokeHostFunction),
+   * bounded timeBounds.maxTime, and a fee ceiling.
+   */
+  private validateSubmissionXdr(xdr: string): void {
+    if (typeof xdr !== "string" || xdr.length === 0) {
+      throw new BadRequestException("MALFORMED_XDR");
+    }
+    if (Buffer.byteLength(xdr, "utf8") > MAX_XDR_BYTES) {
+      throw new BadRequestException("MALFORMED_XDR");
+    }
+
+    const activePassphrase =
+      process.env.STELLAR_NETWORK_PASSPHRASE ??
+      (process.env.STELLAR_NETWORK === "public" ? Networks.PUBLIC : Networks.TESTNET);
+
+    let parsed: ReturnType<typeof TransactionBuilder.fromXDR>;
+    try {
+      parsed = TransactionBuilder.fromXDR(xdr, activePassphrase);
+    } catch {
+      throw new BadRequestException("MALFORMED_XDR");
+    }
+
+    const envelope = parsed as unknown as {
+      feeSource?: () => string;
+      innerTransaction?: { operations?: unknown[]; timeBounds?: { maxTime?: string | number } };
+      operations?: unknown[];
+      timeBounds?: { maxTime?: string | number };
+      fee?: string | number;
+    };
+
+    const isFeeBump = typeof envelope.feeSource === "function";
+    const inner = isFeeBump ? envelope.innerTransaction : envelope;
+    if (!inner || !Array.isArray(inner.operations)) {
+      throw new BadRequestException("MALFORMED_XDR");
+    }
+
+    const maxTimeRaw = inner.timeBounds?.maxTime;
+    const maxTime = maxTimeRaw === undefined ? 0 : Number(maxTimeRaw);
+    if (!Number.isFinite(maxTime) || maxTime <= 0) {
+      throw new BadRequestException("MALFORMED_XDR");
+    }
+    if (maxTime * 1000 < Date.now()) {
+      throw new GoneException("TRANSACTION_EXPIRED");
+    }
+
+    const feeRaw = isFeeBump ? envelope.fee : envelope.fee;
+    const fee = BigInt(feeRaw ?? 0);
+    if (fee < 0n || fee > MAX_FEE_STROOPS) {
+      throw new BadRequestException("MALFORMED_XDR");
+    }
+
+    const quickexContractId = process.env.QUICKEX_CONTRACT_ID;
+    for (const op of inner.operations) {
+      const opType = (op as { type?: string }).type;
+      if (!opType || !ALLOWED_OPERATION_TYPES.has(opType)) {
+        throw new ForbiddenException("UNAUTHORIZED");
+      }
+      if (opType === "invokeHostFunction") {
+        const hostFn = (op as { func?: { invokeContract?: () => { contractId?: () => { toString?: () => string } } } }).func;
+        const contractId = hostFn?.invokeContract?.()?.contractId?.()?.toString?.();
+        if (!quickexContractId || contractId !== quickexContractId) {
+          throw new ForbiddenException("UNAUTHORIZED");
+        }
+      }
+    }
   }
 
   @Get()
@@ -196,6 +280,7 @@ export class TransactionsController {
     @Body() dto: SubmitSignedTransactionDto,
     @Req() req: Request,
   ) {
+    this.validateSubmissionXdr((dto as { signedXdr?: string }).signedXdr ?? "");
     const result = await this.tracing.traceSubmit(
       'submit',
       () => this.transactionService.submitSignedTransaction(dto),
