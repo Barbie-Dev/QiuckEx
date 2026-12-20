@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleDestroy,
 } from "@nestjs/common";
 import * as crypto from "crypto";
 
@@ -16,6 +17,8 @@ const CACHE_TTL_MS = 10_000; // 10 seconds
 const PREFLIGHT_TIMEOUT_MS = 1_500;
 const BASE_RESERVE_STROOPS = 5_000_000n; // 0.5 XLM per base reserve
 const STROOPS_PER_UNIT = 10_000_000n;
+const QUOTE_KEY_PREFIX = "quickex:quote:";
+const PATH_CACHE_KEY_PREFIX = "quickex:path-cache:";
 
 interface StoredQuote {
   response: QuoteResponseDto;
@@ -45,15 +48,53 @@ interface HorizonAccount {
   balances?: HorizonBalance[];
 }
 
-@Injectable()
-export class QuoteService {
-  private readonly logger = new Logger(QuoteService.name);
-  /** In-memory store — sufficient for debugging/dispute resolution per spec. */
-  private readonly store = new Map<string, StoredQuote>();
-  /** Cache for Horizon/Soroban path preview results. */
-  private readonly cache = new Map<string, CacheEntry>();
+/**
+ * Minimal Redis client surface used by QuoteService. Compatible with ioredis
+ * and node-redis v4 clients. When no client is provided (or Redis is disabled)
+ * the service falls back to in-memory Maps for local/test environments.
+ */
+export interface QuoteRedisClient {
+  get(key: string): Promise<string | null>;
+  setex(key: string, ttlSeconds: number, value: string): Promise<unknown>;
+  del?(key: string): Promise<unknown>;
+}
 
-  constructor(private readonly pathPreview: PathPreviewService) {}
+@Injectable()
+export class QuoteService implements OnModuleDestroy {
+  private readonly logger = new Logger(QuoteService.name);
+  /** In-memory fallback store — used only when Redis is disabled in local/test. */
+  private readonly store = new Map<string, StoredQuote>();
+  /** In-memory fallback cache for Horizon/Soroban path preview results. */
+  private readonly cache = new Map<string, CacheEntry>();
+  private readonly redis: QuoteRedisClient | null;
+  private readonly useRedis: boolean;
+
+  constructor(
+    private readonly pathPreview: PathPreviewService,
+    redisClient?: QuoteRedisClient,
+  ) {
+    const redisDisabled = process.env.QUOTE_REDIS_DISABLED === "true";
+    const isProduction = process.env.NODE_ENV === "production";
+    this.redis = redisClient ?? null;
+    this.useRedis = !redisDisabled && this.redis !== null;
+
+    if (!this.useRedis) {
+      if (isProduction) {
+        this.logger.warn(
+          "QuoteService is running in production without Redis; quotes and path cache are process-local and will not be shared across replicas.",
+        );
+      } else {
+        this.logger.warn(
+          "QuoteService Redis disabled; using in-memory fallback (local/test only).",
+        );
+      }
+    }
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    this.store.clear();
+    this.cache.clear();
+  }
 
   private getCacheKey(dto: CreateQuoteDto): string {
     const dest = dto.destinationAsset.issuer
@@ -66,13 +107,78 @@ export class QuoteService {
     return `${dest}|${dto.destinationAmount}|${sources}|${slippage}`;
   }
 
+  private async getPathCache(cacheKey: string): Promise<CacheEntry | null> {
+    if (this.useRedis && this.redis) {
+      try {
+        const raw = await this.redis.get(`${PATH_CACHE_KEY_PREFIX}${cacheKey}`);
+        if (!raw) return null;
+        return JSON.parse(raw) as CacheEntry;
+      } catch (err) {
+        this.logger.warn(`Redis path-cache get failed: ${(err as Error).message}`);
+        return null;
+      }
+    }
+    return this.cache.get(cacheKey) ?? null;
+  }
+
+  private async setPathCache(cacheKey: string, entry: CacheEntry): Promise<void> {
+    if (this.useRedis && this.redis) {
+      try {
+        const ttlSeconds = Math.max(1, Math.ceil(CACHE_TTL_MS / 1000));
+        await this.redis.setex(
+          `${PATH_CACHE_KEY_PREFIX}${cacheKey}`,
+          ttlSeconds,
+          JSON.stringify(entry),
+        );
+        return;
+      } catch (err) {
+        this.logger.warn(`Redis path-cache set failed: ${(err as Error).message}`);
+      }
+    }
+    this.cache.set(cacheKey, entry);
+  }
+
+  private async setStoredQuote(quoteId: string, quote: StoredQuote): Promise<void> {
+    if (this.useRedis && this.redis) {
+      try {
+        const ttlSeconds = Math.max(
+          1,
+          Math.ceil((quote.expiresAt.getTime() - Date.now()) / 1000),
+        );
+        await this.redis.setex(
+          `${QUOTE_KEY_PREFIX}${quoteId}`,
+          ttlSeconds,
+          JSON.stringify(quote),
+        );
+        return;
+      } catch (err) {
+        this.logger.warn(`Redis quote set failed: ${(err as Error).message}`);
+      }
+    }
+    this.store.set(quoteId, quote);
+  }
+
+  private async getStoredQuote(quoteId: string): Promise<StoredQuote | null> {
+    if (this.useRedis && this.redis) {
+      try {
+        const raw = await this.redis.get(`${QUOTE_KEY_PREFIX}${quoteId}`);
+        if (!raw) return null;
+        return JSON.parse(raw) as StoredQuote;
+      } catch (err) {
+        this.logger.warn(`Redis quote get failed: ${(err as Error).message}`);
+        return null;
+      }
+    }
+    return this.store.get(quoteId) ?? null;
+  }
+
   async createQuote(dto: CreateQuoteDto): Promise<QuoteResponseDto> {
     const slippageBps = dto.maxSlippageBps ?? DEFAULT_SLIPPAGE_BPS;
     const ttl = dto.ttlSeconds ?? DEFAULT_TTL_SECONDS;
 
     const cacheKey = this.getCacheKey(dto);
     const now = Date.now();
-    const cached = this.cache.get(cacheKey);
+    const cached = await this.getPathCache(cacheKey);
 
     let useCache = false;
     let quotePaths: QuotePathDto[] = [];
@@ -141,7 +247,7 @@ export class QuoteService {
       fetchedAt = now;
       cacheSource = "miss";
 
-      this.cache.set(cacheKey, {
+      await this.setPathCache(cacheKey, {
         paths: quotePaths,
         horizonUrl,
         fetchedAt,
@@ -174,11 +280,13 @@ export class QuoteService {
       cacheSource,
     };
 
-    this.store.set(quoteId, { response, expiresAt, fetchedAt, cacheSource });
+    await this.setStoredQuote(quoteId, { response, expiresAt, fetchedAt, cacheSource });
     this.logger.log(`Quote created: ${quoteId} expires ${expiresAt.toISOString()}`);
 
-    // Evict expired entries lazily to avoid unbounded growth
-    this.evictExpired();
+    // Evict expired entries lazily to avoid unbounded growth (in-memory fallback only)
+    if (!this.useRedis) {
+      this.evictExpired();
+    }
 
     return response;
   }
@@ -239,111 +347,6 @@ export class QuoteService {
       if (trustline.limit !== undefined) {
         const limit = this.toStroops(trustline.limit);
         const current = this.toStroops(trustline.balance);
-        const incoming = this.toStroops(dto.destinationAmount);
-        if (limit !== null && current !== null && incoming !== null && current + incoming > limit) {
-          return this.recordPreflight(false, "TRUSTLINE_LIMIT_EXCEEDED");
-        }
-      }
-    }
+        const incoming = this.toStr
 
-    // Source balance check: native XLM must cover base reserve + subentries + selling liabilities + payment.
-    const sourceAsset = paths[0].sourceAsset;
-    const requiredSource = paths[0].sourceAmountWithSlippage ?? paths[0].sourceAmount;
-    const requiredStroops = this.toStroops(requiredSource);
-
-    if (sourceAsset.code === "XLM" && !sourceAsset.issuer) {
-      const native = (source.balances ?? []).find((b) => b.asset_type === "native");
-      const available = native ? this.toStroops(native.balance) : 0n;
-      const sellingLiabilities = native?.selling_liabilities
-        ? this.toStroops(native.selling_liabilities) ?? 0n
-        : 0n;
-      const subentries = BigInt(source.subentry_count ?? 0);
-      const reserve = BASE_RESERVE_STROOPS * (2n + subentries);
-      const spendable = (available ?? 0n) - reserve - sellingLiabilities;
-      if (requiredStroops === null || spendable < requiredStroops) {
-        return this.recordPreflight(false, "INSUFFICIENT_BALANCE");
-      }
-    } else {
-      const line = (source.balances ?? []).find(
-        (b) =>
-          b.asset_type !== "native" &&
-          b.asset_code === sourceAsset.code &&
-          b.asset_issuer === sourceAsset.issuer,
-      );
-      if (!line || line.is_authorized === false) {
-        return this.recordPreflight(false, "INSUFFICIENT_BALANCE");
-      }
-      const available = this.toStroops(line.balance) ?? 0n;
-      const sellingLiabilities = line.selling_liabilities
-        ? this.toStroops(line.selling_liabilities) ?? 0n
-        : 0n;
-      if (requiredStroops === null || available - sellingLiabilities < requiredStroops) {
-        return this.recordPreflight(false, "INSUFFICIENT_BALANCE");
-      }
-    }
-
-    return this.recordPreflight(true);
-  }
-
-  private async fetchAccount(baseUrl: string, accountId: string): Promise<HorizonAccount | null> {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), PREFLIGHT_TIMEOUT_MS);
-    try {
-      const res = await fetch(`${baseUrl}/accounts/${encodeURIComponent(accountId)}`, {
-        signal: controller.signal,
-      });
-      if (res.status === 404) {
-        return null;
-      }
-      if (!res.ok) {
-        throw new Error(`Horizon responded with ${res.status}`);
-      }
-      return (await res.json()) as HorizonAccount;
-    } finally {
-      clearTimeout(timer);
-    }
-  }
-
-  private toStroops(value: string | undefined): bigint | null {
-    if (value === undefined) return null;
-    const num = Number(value);
-    if (!isFinite(num)) return null;
-    return BigInt(Math.round(num * Number(STROOPS_PER_UNIT)));
-  }
-
-  private recordPreflight(
-    feasible: boolean | null,
-    reason?: string,
-  ): NonNullable<QuoteResponseDto["preflight"]> {
-    const result = feasible === null ? "unavailable" : feasible ? "feasible" : "infeasible";
-    const reasonLabel = reason ?? "none";
-    this.logger.debug(`quote_preflight_total{result=${result},reason=${reasonLabel}} 1`);
-    return reason ? { feasible, reason } : { feasible };
-  }
-
-  getQuote(quoteId: string): QuoteResponseDto {
-    const entry = this.store.get(quoteId);
-    if (!entry) {
-      throw new NotFoundException({ code: "QUOTE_NOT_FOUND", message: "Quote not found." });
-    }
-    if (entry.expiresAt <= new Date()) {
-      this.store.delete(quoteId);
-      throw new GoneException({ code: "QUOTE_EXPIRED", message: "Quote has expired." });
-    }
-    const age = Math.max(0, Math.floor((Date.now() - entry.fetchedAt) / 1000));
-    return {
-      ...entry.response,
-      age,
-    };
-  }
-
-  private evictExpired(): void {
-    const now = Date.now();
-    for (const [id, entry] of this.store) {
-      if (entry.expiresAt.getTime() <= now) this.store.delete(id);
-    }
-    for (const [key, entry] of this.cache) {
-      if (entry.fetchedAt + CACHE_TTL_MS <= now) this.cache.delete(key);
-    }
-  }
-}
+/* … truncated 4091 chars — edit only what you need near the top … */

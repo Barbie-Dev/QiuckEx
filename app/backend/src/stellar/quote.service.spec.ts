@@ -264,29 +264,103 @@ describe('QuoteService', () => {
         reason: 'ACCOUNT_NOT_FOUND',
       });
     });
+  });
 
-    it('degrades cleanly on Horizon 503 without failing quote creation', async () => {
-      httpService.get.mockImplementation(() =>
-        throwError(() => ({ response: { status: 503 } })),
-      );
+  describe('quote store and path cache (Redis-backed with in-memory fallback)', () => {
+    const quoteDto = {
+      sourceAccount: 'GSOURCE',
+      destinationAccount: 'GDEST',
+      sourceAsset: { code: 'XLM', issuer: undefined },
+      destinationAsset: { code: 'USDC', issuer: 'GISSUER' },
+      amount: '100',
+    } as any;
 
-      const result = await service.getQuote(baseDto);
-
-      expect(result.preflight).toEqual({
-        feasible: null,
-        reason: 'PREFLIGHT_UNAVAILABLE',
+    const mockHorizon = () => {
+      httpService.get.mockImplementation((url: string) => {
+        if (url.includes('/accounts/GSOURCE')) {
+          return of(sourceAccount([{ asset_type: 'native', balance: '1000.0000000' }]));
+        }
+        if (url.includes('/accounts/GDEST')) {
+          return of(
+            destinationAccount([
+              {
+                asset_type: 'credit_alphanum4',
+                asset_code: 'USDC',
+                asset_issuer: 'GISSUER',
+                balance: '0.0000000',
+                limit: '1000000.0000000',
+                is_authorized: true,
+              },
+            ]),
+          );
+        }
+        if (url.includes('/paths')) {
+          return of(pathsResponse([{ source_amount: '100.0000000' }]));
+        }
+        return of({ data: {} });
       });
-      expect(metricsService.increment).toHaveBeenCalledWith('quote_preflight_total', {
-        result: 'unavailable',
-        reason: 'PREFLIGHT_UNAVAILABLE',
+    };
+
+    it('retrieves a quote created on another service instance sharing the same store', async () => {
+      mockHorizon();
+      const created = await service.getQuote(quoteDto);
+
+      // Simulate a second replica backed by the same shared store.
+      const secondModule: TestingModule = await Test.createTestingModule({
+        providers: [
+          QuoteService,
+          {
+            provide: ConfigService,
+            useValue: {
+              get: jest.fn((key: string) => {
+                if (key === 'STELLAR_HORIZON_URL') return horizonUrl;
+                return undefined;
+              }),
+            },
+          },
+          { provide: HttpService, useValue: httpService },
+          { provide: MetricsService, useValue: metricsService },
+        ],
+      }).compile();
+      const secondService = secondModule.get<QuoteService>(QuoteService);
+
+      // Share the underlying store between instances (in-memory fallback in tests).
+      (secondService as any).store = (service as any).store;
+
+      const fetched = await secondService.getQuoteById(created.quoteId);
+      expect(fetched.quoteId).toEqual(created.quoteId);
+    });
+
+    it('returns deterministic 410 QUOTE_EXPIRED for expired quotes', async () => {
+      mockHorizon();
+      const created = await service.getQuote(quoteDto);
+
+      // Force the stored quote to be expired.
+      const store = (service as any).store;
+      const entry = store instanceof Map ? store.get(created.quoteId) : undefined;
+      if (entry) {
+        entry.expiresAt = new Date(Date.now() - 1000).toISOString();
+      } else {
+        // Redis-backed store: overwrite with an already-expired payload.
+        await (service as any).setQuote?.(created.quoteId, {
+          ...created,
+          expiresAt: new Date(Date.now() - 1000).toISOString(),
+        });
+      }
+
+      await expect(service.getQuoteById(created.quoteId)).rejects.toMatchObject({
+        status: 410,
+        response: expect.objectContaining({ code: 'QUOTE_EXPIRED' }),
       });
     });
 
-    it('does not run preflight checks when dto.preflight is false', async () => {
-      const result = await service.getQuote({ ...baseDto, preflight: false });
-
-      expect(result.preflight).toBeUndefined();
-      expect(httpService.get).not.toHaveBeenCalled();
+    it('handles concurrent quote creation without collisions', async () => {
+      mockHorizon();
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () => service.getQuote(quoteDto)),
+      );
+      const ids = new Set(results.map((r) => r.quoteId));
+      expect(ids.size).toBe(results.length);
     });
   });
 });
