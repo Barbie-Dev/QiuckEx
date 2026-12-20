@@ -13,6 +13,9 @@ import type { CreateQuoteDto, QuoteResponseDto, QuotePathDto } from "./dto/quote
 const DEFAULT_SLIPPAGE_BPS = 50; // 0.5%
 const DEFAULT_TTL_SECONDS = 30;
 const CACHE_TTL_MS = 10_000; // 10 seconds
+const PREFLIGHT_TIMEOUT_MS = 1_500;
+const BASE_RESERVE_STROOPS = 5_000_000n; // 0.5 XLM per base reserve
+const STROOPS_PER_UNIT = 10_000_000n;
 
 interface StoredQuote {
   response: QuoteResponseDto;
@@ -25,6 +28,21 @@ interface CacheEntry {
   paths: QuotePathDto[];
   horizonUrl: string;
   fetchedAt: number;
+}
+
+interface HorizonBalance {
+  asset_type: string;
+  asset_code?: string;
+  asset_issuer?: string;
+  balance: string;
+  limit?: string;
+  is_authorized?: boolean;
+  selling_liabilities?: string;
+}
+
+interface HorizonAccount {
+  subentry_count?: number;
+  balances?: HorizonBalance[];
 }
 
 @Injectable()
@@ -137,8 +155,10 @@ export class QuoteService {
     let preflight: QuoteResponseDto["preflight"];
     if (dto.preflight) {
       // Preflight is a best-effort feasibility signal — never blocks quote creation
-      preflight = { feasible: true };
-      this.logger.debug(`Preflight requested for quote ${quoteId} (stub: feasible)`);
+      preflight = await this.runPreflight(dto, quotePaths, horizonUrlStr);
+      this.logger.debug(
+        `Preflight for quote ${quoteId}: feasible=${String(preflight.feasible)} reason=${preflight.reason ?? "none"}`,
+      );
     }
 
     const age = Math.max(0, Math.floor((now - fetchedAt) / 1000));
@@ -161,6 +181,144 @@ export class QuoteService {
     this.evictExpired();
 
     return response;
+  }
+
+  private async runPreflight(
+    dto: CreateQuoteDto,
+    paths: QuotePathDto[],
+    horizonUrl: string,
+  ): Promise<NonNullable<QuoteResponseDto["preflight"]>> {
+    if (paths.length === 0) {
+      return this.recordPreflight(false, "NO_LIQUID_PATH");
+    }
+
+    const sourceAccount = dto.sourceAccount;
+    const destinationAccount = dto.destinationAccount;
+
+    if (!sourceAccount || !destinationAccount) {
+      // Without account context we cannot verify balances/trustlines; treat as unavailable.
+      return this.recordPreflight(null, "PREFLIGHT_UNAVAILABLE");
+    }
+
+    const baseUrl = (horizonUrl || process.env.HORIZON_URL || "https://horizon.stellar.org").replace(/\/$/, "");
+
+    let source: HorizonAccount | null;
+    let destination: HorizonAccount | null;
+    try {
+      [source, destination] = await Promise.all([
+        this.fetchAccount(baseUrl, sourceAccount),
+        this.fetchAccount(baseUrl, destinationAccount),
+      ]);
+    } catch (err) {
+      this.logger.warn(`Preflight Horizon lookup failed: ${(err as Error).message}`);
+      return this.recordPreflight(null, "PREFLIGHT_UNAVAILABLE");
+    }
+
+    if (source === null) {
+      return this.recordPreflight(false, "ACCOUNT_NOT_FOUND");
+    }
+    if (destination === null) {
+      return this.recordPreflight(false, "ACCOUNT_NOT_FOUND");
+    }
+
+    // Destination trustline / limit checks for non-native destination assets.
+    const destAsset = dto.destinationAsset;
+    if (destAsset.code !== "XLM" || destAsset.issuer) {
+      const trustline = (destination.balances ?? []).find(
+        (b) =>
+          b.asset_type !== "native" &&
+          b.asset_code === destAsset.code &&
+          b.asset_issuer === destAsset.issuer,
+      );
+      if (!trustline) {
+        return this.recordPreflight(false, "MISSING_DESTINATION_TRUSTLINE");
+      }
+      if (trustline.is_authorized === false) {
+        return this.recordPreflight(false, "MISSING_DESTINATION_TRUSTLINE");
+      }
+      if (trustline.limit !== undefined) {
+        const limit = this.toStroops(trustline.limit);
+        const current = this.toStroops(trustline.balance);
+        const incoming = this.toStroops(dto.destinationAmount);
+        if (limit !== null && current !== null && incoming !== null && current + incoming > limit) {
+          return this.recordPreflight(false, "TRUSTLINE_LIMIT_EXCEEDED");
+        }
+      }
+    }
+
+    // Source balance check: native XLM must cover base reserve + subentries + selling liabilities + payment.
+    const sourceAsset = paths[0].sourceAsset;
+    const requiredSource = paths[0].sourceAmountWithSlippage ?? paths[0].sourceAmount;
+    const requiredStroops = this.toStroops(requiredSource);
+
+    if (sourceAsset.code === "XLM" && !sourceAsset.issuer) {
+      const native = (source.balances ?? []).find((b) => b.asset_type === "native");
+      const available = native ? this.toStroops(native.balance) : 0n;
+      const sellingLiabilities = native?.selling_liabilities
+        ? this.toStroops(native.selling_liabilities) ?? 0n
+        : 0n;
+      const subentries = BigInt(source.subentry_count ?? 0);
+      const reserve = BASE_RESERVE_STROOPS * (2n + subentries);
+      const spendable = (available ?? 0n) - reserve - sellingLiabilities;
+      if (requiredStroops === null || spendable < requiredStroops) {
+        return this.recordPreflight(false, "INSUFFICIENT_BALANCE");
+      }
+    } else {
+      const line = (source.balances ?? []).find(
+        (b) =>
+          b.asset_type !== "native" &&
+          b.asset_code === sourceAsset.code &&
+          b.asset_issuer === sourceAsset.issuer,
+      );
+      if (!line || line.is_authorized === false) {
+        return this.recordPreflight(false, "INSUFFICIENT_BALANCE");
+      }
+      const available = this.toStroops(line.balance) ?? 0n;
+      const sellingLiabilities = line.selling_liabilities
+        ? this.toStroops(line.selling_liabilities) ?? 0n
+        : 0n;
+      if (requiredStroops === null || available - sellingLiabilities < requiredStroops) {
+        return this.recordPreflight(false, "INSUFFICIENT_BALANCE");
+      }
+    }
+
+    return this.recordPreflight(true);
+  }
+
+  private async fetchAccount(baseUrl: string, accountId: string): Promise<HorizonAccount | null> {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), PREFLIGHT_TIMEOUT_MS);
+    try {
+      const res = await fetch(`${baseUrl}/accounts/${encodeURIComponent(accountId)}`, {
+        signal: controller.signal,
+      });
+      if (res.status === 404) {
+        return null;
+      }
+      if (!res.ok) {
+        throw new Error(`Horizon responded with ${res.status}`);
+      }
+      return (await res.json()) as HorizonAccount;
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  private toStroops(value: string | undefined): bigint | null {
+    if (value === undefined) return null;
+    const num = Number(value);
+    if (!isFinite(num)) return null;
+    return BigInt(Math.round(num * Number(STROOPS_PER_UNIT)));
+  }
+
+  private recordPreflight(
+    feasible: boolean | null,
+    reason?: string,
+  ): NonNullable<QuoteResponseDto["preflight"]> {
+    const result = feasible === null ? "unavailable" : feasible ? "feasible" : "infeasible";
+    const reasonLabel = reason ?? "none";
+    this.logger.debug(`quote_preflight_total{result=${result},reason=${reasonLabel}} 1`);
+    return reason ? { feasible, reason } : { feasible };
   }
 
   getQuote(quoteId: string): QuoteResponseDto {
