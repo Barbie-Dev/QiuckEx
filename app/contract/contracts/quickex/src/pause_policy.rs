@@ -40,6 +40,7 @@ pub enum EntryPoint {
     CleanupEscrow = 14,
     ExtendEscrowTtl = 15,
     ExtendEscrowExpiry = 16,
+    BumpInstanceTtl = 17,
 }
 
 impl EntryPoint {
@@ -60,7 +61,8 @@ impl EntryPoint {
             | EntryPoint::ResolveDisputeMultiSig
             | EntryPoint::CleanupEscrow
             | EntryPoint::ExtendEscrowTtl
-            | EntryPoint::ExtendEscrowExpiry => None,
+            | EntryPoint::ExtendEscrowExpiry
+            | EntryPoint::BumpInstanceTtl => None,
         }
     }
 
@@ -74,6 +76,7 @@ impl EntryPoint {
                 | EntryPoint::CleanupEscrow
                 | EntryPoint::ExtendEscrowTtl
                 | EntryPoint::ExtendEscrowExpiry
+                | EntryPoint::BumpInstanceTtl
         )
     }
 }

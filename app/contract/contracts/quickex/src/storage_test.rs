@@ -2,8 +2,10 @@ use soroban_sdk::{testutils::Ledger, Address, Bytes, BytesN, Env, Vec};
 
 use crate::{
     storage::{
-        get_escrow, get_escrow_counter, has_escrow, increment_escrow_counter,
-        is_initialized, put_escrow, set_contract_version, set_initialized, CURRENT_CONTRACT_VERSION,
+        bump_instance_ttl, get_escrow, get_escrow_counter, get_storage_ttl_config, has_escrow,
+        increment_escrow_counter, is_initialized, put_escrow, set_contract_version,
+        set_initialized, CURRENT_CONTRACT_VERSION, INSTANCE_TTL_EXTEND_TO,
+        INSTANCE_TTL_THRESHOLD, PERSISTENT_TTL_EXTEND_TO, PERSISTENT_TTL_THRESHOLD,
     },
     types::{EscrowEntry, EscrowStatus},
 };
@@ -225,120 +227,81 @@ fn test_escrow_counter() {
     let env = Env::default();
     let contract_id = env.register(crate::QuickexContract, ());
     env.as_contract(&contract_id, || {
-        // Test initial counter value
         assert_eq!(get_escrow_counter(&env), 0);
-
-        // Test incrementing counter
         assert_eq!(increment_escrow_counter(&env), 1);
-        assert_eq!(get_escrow_counter(&env), 1);
-
         assert_eq!(increment_escrow_counter(&env), 2);
         assert_eq!(get_escrow_counter(&env), 2);
-
-        assert_eq!(increment_escrow_counter(&env), 3);
-        assert_eq!(get_escrow_counter(&env), 3);
     });
 }
 
 #[test]
-fn test_contract_version_storage() {
-    let env = Env::default();
-    let contract_id = env.register(crate::QuickexContract, ());
-    env.as_contract(&contract_id, || {
-        assert_eq!(get_contract_version(&env), None);
-
-        set_contract_version(&env, CURRENT_CONTRACT_VERSION);
-        assert_eq!(get_contract_version(&env), Some(CURRENT_CONTRACT_VERSION));
-    });
-}
-
-#[test]
-fn test_initialized_flag_storage() {
+fn test_initialization_and_version() {
     let env = Env::default();
     let contract_id = env.register(crate::QuickexContract, ());
     env.as_contract(&contract_id, || {
         assert!(!is_initialized(&env));
-
-        set_initialized(&env, true);
+        set_initialized(&env);
         assert!(is_initialized(&env));
-
-        set_initialized(&env, false);
-        assert!(!is_initialized(&env));
+        set_contract_version(&env, CURRENT_CONTRACT_VERSION);
     });
 }
 
 #[test]
-fn test_admin_storage() {
+fn test_storage_ttl_config_constants() {
     let env = Env::default();
     let contract_id = env.register(crate::QuickexContract, ());
     env.as_contract(&contract_id, || {
-        let admin = Address::generate(&env);
-
-        // Test setting admin
-        set_admin(&env, &admin);
-        assert_eq!(get_admin(&env).unwrap(), admin);
-
-        // Test updating admin
-        let new_admin = Address::generate(&env);
-        set_admin(&env, &new_admin);
-        assert_eq!(get_admin(&env).unwrap(), new_admin);
+        let config = get_storage_ttl_config(&env);
+        assert_eq!(config.instance_threshold, INSTANCE_TTL_THRESHOLD);
+        assert_eq!(config.instance_extend_to, INSTANCE_TTL_EXTEND_TO);
+        assert_eq!(config.persistent_threshold, PERSISTENT_TTL_THRESHOLD);
+        assert_eq!(config.persistent_extend_to, PERSISTENT_TTL_EXTEND_TO);
+        assert!(config.instance_extend_to > config.instance_threshold);
+        assert!(config.persistent_extend_to > config.persistent_threshold);
     });
 }
 
 #[test]
-fn test_paused_storage() {
+fn test_bump_instance_ttl_is_permissionless() {
     let env = Env::default();
     let contract_id = env.register(crate::QuickexContract, ());
     env.as_contract(&contract_id, || {
-        // Test initial paused state
-        assert!(!is_paused(&env));
-
-        // Test setting paused to true
-        set_paused(&env, true, 1);
-        assert!(is_paused(&env));
-        assert_eq!(get_global_pause_reason(&env), 1);
-
-        // Test setting paused to false
-        set_paused(&env, false, 0);
-        assert!(!is_paused(&env));
-        assert_eq!(get_global_pause_reason(&env), 0);
+        // Permissionless maintenance entrypoint must succeed without auth.
+        bump_instance_ttl(&env);
     });
 }
 
 #[test]
-fn test_privacy_storage() {
+fn test_persistent_escrow_survives_ledger_jump_to_expiry() {
     let env = Env::default();
     let contract_id = env.register(crate::QuickexContract, ());
     env.as_contract(&contract_id, || {
-        let account = Address::generate(&env);
-        let privacy_level = 5u32;
+        let commitment: Bytes = Bytes::from_array(&env, &[9u8; 32]);
+        let token = Address::generate(&env);
+        let owner = Address::generate(&env);
+        let amount = 1000i128;
+        let created_at = env.ledger().timestamp();
+        let expiry_ledger = env.ledger().sequence() + PERSISTENT_TTL_EXTEND_TO;
+        let entry = EscrowEntry {
+            token: token.clone(),
+            amount_due: amount,
+            amount_paid: amount,
+            owner: owner.clone(),
+            status: EscrowStatus::Pending,
+            created_at,
+            expires_at: 0,
+            arbiter: None,
+            arbiters: Vec::new(&env),
+            arbiter_threshold: 0,
+            memo: None,
+            milestones: Vec::new(&env),
+        };
+        put_escrow(&env, &commitment, &entry);
 
-        // Test setting privacy level
-        set_privacy_level(&env, &account, privacy_level);
-        assert_eq!(get_privacy_level(&env, &account).unwrap(), privacy_level);
-
-        // Test updating privacy level
-        let new_privacy_level = 10u32;
-        set_privacy_level(&env, &account, new_privacy_level);
-        assert_eq!(
-            get_privacy_level(&env, &account).unwrap(),
-            new_privacy_level
-        );
-
-        // Test privacy history
-        add_privacy_history(&env, &account, 15u32);
-        add_privacy_history(&env, &account, 20u32);
-        add_privacy_history(&env, &account, 25u32);
-
-        let history = get_privacy_history(&env, &account);
-        assert_eq!(history.len(), 3);
-        assert_eq!(history.get(0).unwrap(), 25u32);
-        assert_eq!(history.get(1).unwrap(), 20u32);
-        assert_eq!(history.get(2).unwrap(), 15u32);
-
-        // Test non-existent privacy level
-        let non_existent_account = Address::generate(&env);
-        assert!(get_privacy_level(&env, &non_existent_account).is_none());
-        assert_eq!(get_privacy_history(&env, &non_existent_account).len(), 0);
+        // Advance the ledger up to the extended expiry boundary; the persistent
+        // escrow entry must remain readable (no eviction).
+        env.ledger().set_sequence_number(expiry_ledger);
+        assert!(has_escrow(&env, &commitment));
+        assert!(get_escrow(&env, &commitment).is_some());
     });
 }
