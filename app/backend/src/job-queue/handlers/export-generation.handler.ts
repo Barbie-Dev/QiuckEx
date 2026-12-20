@@ -1,13 +1,14 @@
 /**
  * Job Queue System - Export Generation Handler
- * 
+ *
  * Implements the JobHandler interface for export generation jobs.
  * Generates CSV/JSON exports from database queries and delivers via specified method.
- * 
+ *
  * Requirements: 9.3, 9.4, 9.5, 15.4, 15.5
  */
 
 import { Injectable, Logger } from '@nestjs/common';
+import { createHash } from 'crypto';
 import { JobHandler, Job, CancellationToken } from '../types';
 import { ExportGenerationPayload } from '../types/job-payloads.types';
 import { SupabaseService } from '../../supabase/supabase.service';
@@ -24,7 +25,7 @@ export class PermanentJobError extends Error {
 
 /**
  * Export Generation Handler
- * 
+ *
  * Generates CSV/JSON exports from database queries.
  * Checks cancellation token every 1000 records during export generation.
  * Delivers export via specified deliveryMethod (webhook, email, download link).
@@ -33,6 +34,8 @@ export class PermanentJobError extends Error {
 export class ExportGenerationHandler implements JobHandler<ExportGenerationPayload> {
   private readonly logger = new Logger(ExportGenerationHandler.name);
   private readonly cancellationCheckInterval = 1000; // Check every 1000 records
+  private readonly exportBucket = 'exports';
+  private readonly signedUrlExpirySeconds = 15 * 60; // 15 minutes
 
   constructor(
     private readonly supabase: SupabaseService,
@@ -40,16 +43,16 @@ export class ExportGenerationHandler implements JobHandler<ExportGenerationPaylo
 
   /**
    * Execute export generation
-   * 
+   *
    * Generates CSV/JSON export from database queries based on exportType and filters.
    * Checks cancellation token every 1000 records during generation.
    * Delivers export via specified deliveryMethod.
-   * 
+   *
    * @param job - The export generation job
    * @param cancellationToken - Token to check for cancellation
    * @throws PermanentJobError for validation failures
    * @throws Error for transient failures (database errors, delivery failures)
-   * 
+   *
    * **Validates: Requirements 9.3, 9.4, 9.5**
    */
   async execute(job: Job<ExportGenerationPayload>, cancellationToken: CancellationToken): Promise<void> {
@@ -83,6 +86,7 @@ export class ExportGenerationHandler implements JobHandler<ExportGenerationPaylo
     } catch (error) {
       // Re-throw PermanentJobError as-is
       if (error instanceof PermanentJobError) {
+        await this.notifyFailure(userId, exportType, job.id, error);
         throw error;
       }
 
@@ -92,16 +96,17 @@ export class ExportGenerationHandler implements JobHandler<ExportGenerationPaylo
         `Export generation failed (jobId: ${job.id}): ${errorMessage}`,
         error instanceof Error ? error.stack : undefined,
       );
+      await this.notifyFailure(userId, exportType, job.id, error);
       throw new Error(`Export generation failed: ${errorMessage}`);
     }
   }
 
   /**
    * Fetch export data from database
-   * 
+   *
    * Queries the database based on exportType and filters.
    * Checks cancellation token every 1000 records.
-   * 
+   *
    * @param userId - User ID requesting the export
    * @param exportType - Type of data to export
    * @param filters - Filters to apply to the query
@@ -169,10 +174,10 @@ export class ExportGenerationHandler implements JobHandler<ExportGenerationPaylo
 
   /**
    * Generate export file in specified format
-   * 
+   *
    * Converts records to CSV or JSON format.
    * Checks cancellation token every 1000 records.
-   * 
+   *
    * @param records - Records to export
    * @param format - Output format (csv or json)
    * @param cancellationToken - Token to check for cancellation
@@ -226,10 +231,47 @@ export class ExportGenerationHandler implements JobHandler<ExportGenerationPaylo
   }
 
   /**
+   * Upload export artifact to private storage bucket and return a short-lived signed URL.
+   */
+  private async uploadExportArtifact(
+    userId: string,
+    exportType: string,
+    exportData: string,
+    format: string,
+  ): Promise<{ path: string; signedUrl: string; checksum: string }> {
+    const client = this.supabase.getClient();
+    const checksum = createHash('sha256').update(exportData).digest('hex');
+    const contentType = format === 'json' ? 'application/json' : 'text/csv';
+    const path = `${userId}/${exportType}/${Date.now()}-${checksum.slice(0, 12)}.${format}`;
+
+    const { error: uploadError } = await client.storage
+      .from(this.exportBucket)
+      .upload(path, exportData, {
+        contentType,
+        upsert: false,
+        metadata: { checksum, userId, exportType },
+      });
+
+    if (uploadError) {
+      throw new Error(`Export upload failed: ${uploadError.message}`);
+    }
+
+    const { data: signed, error: signError } = await client.storage
+      .from(this.exportBucket)
+      .createSignedUrl(path, this.signedUrlExpirySeconds);
+
+    if (signError || !signed?.signedUrl) {
+      throw new Error(`Signed URL generation failed: ${signError?.message ?? 'unknown error'}`);
+    }
+
+    return { path, signedUrl: signed.signedUrl, checksum };
+  }
+
+  /**
    * Deliver export via specified method
-   * 
+   *
    * Supports webhook, email, and download link delivery methods.
-   * 
+   *
    * @param userId - User ID requesting the export
    * @param exportType - Type of export
    * @param exportData - Export data as string
@@ -247,23 +289,26 @@ export class ExportGenerationHandler implements JobHandler<ExportGenerationPaylo
   ): Promise<void> {
     cancellationToken.throwIfCancelled();
 
+    const { path, signedUrl, checksum } = await this.uploadExportArtifact(
+      userId,
+      exportType,
+      exportData,
+      format,
+    );
+
     switch (deliveryMethod) {
       case 'webhook':
-        // TODO: Implement webhook delivery
-        // For now, just log
-        this.logger.log(`Webhook delivery not yet implemented for user ${userId}`);
+        await this.deliverViaWebhook(userId, exportType, path, signedUrl, checksum, format);
         break;
 
       case 'email':
-        // TODO: Implement email delivery
-        // For now, just log
-        this.logger.log(`Email delivery not yet implemented for user ${userId}`);
+        await this.deliverViaEmail(userId, exportType, signedUrl, format);
         break;
 
       case 'download':
-        // TODO: Implement download link generation (store in S3/Supabase Storage)
-        // For now, just log
-        this.logger.log(`Download link generation not yet implemented for user ${userId}`);
+        this.logger.log(
+          `Download link generated for user ${userId} (expires in ${this.signedUrlExpirySeconds}s)`,
+        );
         break;
 
       default:
@@ -272,66 +317,168 @@ export class ExportGenerationHandler implements JobHandler<ExportGenerationPaylo
   }
 
   /**
-   * Validate export generation payload
-   * 
-   * Checks that required fields are present:
-   * - userId: User requesting the export
-   * - exportType: Type of data to export
-   * - format: Output format
-   * - deliveryMethod: How to deliver the export
-   * 
-   * @param payload - The export generation payload
-   * @throws PermanentJobError if validation fails
-   * 
-   * **Validates: Requirements 9.3, 15.4, 15.5**
+   * Deliver export completion via webhook channel.
    */
-  async validate(payload: ExportGenerationPayload): Promise<void> {
-    const errors: string[] = [];
+  private async deliverViaWebhook(
+    userId: string,
+    exportType: string,
+    path: string,
+    signedUrl: string,
+    checksum: string,
+    format: string,
+  ): Promise<void> {
+    const client = this.supabase.getClient();
+    const { data: prefs } = await client
+      .from('notification_preferences')
+      .select('webhook_enabled, webhook_url')
+      .eq('user_id', userId)
+      .maybeSingle();
 
-    if (!payload.userId || typeof payload.userId !== 'string') {
-      errors.push('userId is required and must be a string');
+    // INV-11: respect user preference suppression
+    if (prefs && prefs.webhook_enabled === false) {
+      this.logger.log(`Webhook delivery suppressed by preference for user ${userId}`);
+      return;
     }
 
-    if (!payload.exportType || !['transactions', 'links', 'payments'].includes(payload.exportType)) {
-      errors.push('exportType is required and must be one of: transactions, links, payments');
+    const webhookUrl = prefs?.webhook_url;
+    if (!webhookUrl) {
+      this.logger.warn(`No webhook URL configured for user ${userId}; skipping webhook delivery`);
+      return;
     }
 
-    if (!payload.format || !['csv', 'json'].includes(payload.format)) {
-      errors.push('format is required and must be one of: csv, json');
-    }
+    const response = await fetch(webhookUrl, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        event: 'export.completed',
+        exportType,
+        format,
+        checksum,
+        downloadUrl: signedUrl,
+        expiresInSeconds: this.signedUrlExpirySeconds,
+      }),
+    });
 
-    if (!payload.deliveryMethod || !['webhook', 'email', 'download'].includes(payload.deliveryMethod)) {
-      errors.push('deliveryMethod is required and must be one of: webhook, email, download');
-    }
-
-    if (!payload.filters || typeof payload.filters !== 'object') {
-      errors.push('filters is required and must be an object');
-    }
-
-    if (errors.length > 0) {
-      throw new PermanentJobError(`Validation failed: ${errors.join(', ')}`);
+    if (!response.ok) {
+      throw new Error(`Webhook delivery failed with status ${response.status}`);
     }
   }
 
   /**
-   * Handle job failure
-   * 
-   * Logs export generation failure.
-   * This is called when the job exhausts all retry attempts and moves to DLQ.
-   * 
-   * @param job - The failed job
-   * @param error - The error that caused the failure
-   * 
-   * **Validates: Requirements 9.5**
+   * Deliver export completion via email channel.
    */
-  async onFailure(job: Job<ExportGenerationPayload>, error: Error): Promise<void> {
-    const { userId, exportType } = job.payload;
+  private async deliverViaEmail(
+    userId: string,
+    exportType: string,
+    signedUrl: string,
+    format: string,
+  ): Promise<void> {
+    const client = this.supabase.getClient();
+    const { data: prefs } = await client
+      .from('notification_preferences')
+      .select('email_enabled')
+      .eq('user_id', userId)
+      .maybeSingle();
 
-    this.logger.error(
-      `Export generation permanently failed for user ${userId} (type: ${exportType}, jobId: ${job.id}): ${error.message}`,
-      error.stack,
-    );
+    // INV-11: respect user preference suppression
+    if (prefs && prefs.email_enabled === false) {
+      this.logger.log(`Email delivery suppressed by preference for user ${userId}`);
+      return;
+    }
 
-    // TODO: Notify user of export failure via notification system
+    const { error } = await client.from('notification_queue').insert({
+      user_id: userId,
+      channel: 'email',
+      template: 'export_ready',
+      payload: {
+        exportType,
+        format,
+        downloadUrl: signedUrl,
+        expiresInSeconds: this.signedUrlExpirySeconds,
+      },
+    });
+
+    if (error) {
+      throw new Error(`Email notification enqueue failed: ${error.message}`);
+    }
+  }
+
+  /**
+   * Dispatch sanitized failure notification (no raw stack traces or SQL errors).
+   */
+  private async notifyFailure(
+    userId: string,
+    exportType: string,
+    jobId: string,
+    error: unknown,
+  ): Promise<void> {
+    const errorCode = error instanceof PermanentJobError ? 'EXPORT_VALIDATION_FAILED' : 'EXPORT_GENERATION_FAILED';
+
+    try {
+      const client = this.supabase.getClient();
+      const { data: prefs } = await client
+        .from('notification_preferences')
+        .select('email_enabled')
+        .eq('user_id', userId)
+        .maybeSingle();
+
+      if (prefs && prefs.email_enabled === false) {
+        return;
+      }
+
+      await client.from('notification_queue').insert({
+        user_id: userId,
+        channel: 'email',
+        template: 'export_failed',
+        payload: {
+          exportType,
+          jobId,
+          errorCode,
+        },
+      });
+    } catch (notifyError) {
+      this.logger.error(
+        `Failed to dispatch export failure notification (jobId: ${jobId})`,
+        notifyError instanceof Error ? notifyError.stack : undefined,
+      );
+    }
+  }
+
+  /**
+   * Scheduled cleanup: delete expired export objects from storage.
+   * Aligns with docs/policies/DATA-RETENTION-PRIVACY-POLICY.md.
+   */
+  async cleanupExpiredExports(retentionMs: number = 24 * 60 * 60 * 1000): Promise<number> {
+    const client = this.supabase.getClient();
+    const cutoff = Date.now() - retentionMs;
+    let deleted = 0;
+
+    const { data: folders, error } = await client.storage.from(this.exportBucket).list('', { limit: 1000 });
+    if (error || !folders) {
+      this.logger.warn(`Export cleanup listing failed: ${error?.message ?? 'unknown error'}`);
+      return 0;
+    }
+
+    for (const folder of folders) {
+      const { data: files } = await client.storage.from(this.exportBucket).list(folder.name, { limit: 1000 });
+      if (!files) continue;
+
+      const expired = files
+        .filter(f => {
+          const ts = Number(f.name.split('-')[0]);
+          return Number.isFinite(ts) && ts < cutoff;
+        })
+        .map(f => `${folder.name}/${f.name}`);
+
+      if (expired.length > 0) {
+        const { error: removeError } = await client.storage.from(this.exportBucket).remove(expired);
+        if (!removeError) {
+          deleted += expired.length;
+        }
+      }
+    }
+
+    this.logger.log(`Export cleanup removed ${deleted} expired objects`);
+    return deleted;
   }
 }
