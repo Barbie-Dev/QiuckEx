@@ -304,6 +304,7 @@ pub(crate) fn deposit_item(
         arbiter,
         arbiters: Vec::new(env),
         arbiter_threshold: 0,
+        disputed_at: 0,
     };
 
     put_escrow_id_mapping(env, &escrow_id, &commitment);
@@ -428,6 +429,7 @@ pub fn deposit_with_commitment(
         arbiter,
         arbiters: Vec::new(env),
         arbiter_threshold: 0,
+        disputed_at: 0,
         memo,
         milestones: Vec::new(env),
     };
@@ -513,6 +515,7 @@ pub fn deposit_partial(
         arbiter,
         arbiters: Vec::new(env),
         arbiter_threshold: 0,
+        disputed_at: 0,
         memo,
         milestones,
     };
@@ -640,6 +643,7 @@ pub fn deposit_multi_sig(
         arbiter: None,
         arbiters,
         arbiter_threshold,
+        disputed_at: 0,
     };
 
     put_escrow_id_mapping(env, &escrow_id, &commitment);
@@ -1319,6 +1323,9 @@ pub fn dispute(env: &Env, commitment: BytesN<32>) -> Result<(), QuickexError> {
 
     let mut updated = entry.clone();
     updated.status = EscrowStatus::Disputed;
+    // Record when the dispute opened so the timeout fallback can compute its
+    // deadline (Issue #700).
+    updated.disputed_at = env.ledger().timestamp();
     put_escrow(env, &commitment_bytes, &updated);
 
     match (multi_sig, single_arbiter) {
@@ -1948,6 +1955,94 @@ pub fn resolve_dispute_timeout(env: &Env, commitment: BytesN<32>) -> Result<(), 
         entry.owner.clone(),
         entry.token.clone(),
         entry.amount_paid,
+        0,
+    );
+
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// resolve_timed_out_dispute (arbiter-unresponsive fallback, Issue #700)
+// ---------------------------------------------------------------------------
+
+/// Fallback resolution for a disputed escrow whose arbiter never resolved it
+/// before the governance-configured dispute timeout elapsed (Issue #700).
+///
+/// Callable by anyone once `now >= disputed_at + dispute_timeout_secs`. The
+/// arbiter keeps exclusive resolution authority before that deadline: this
+/// entrypoint rejects any call made earlier, so it can never be used to
+/// front-run an arbiter decision.
+///
+/// On success the escrow is refunded to `entry.owner` in full (no fee, so
+/// INV-01 zero value loss holds) and moved to the terminal `Refunded` status
+/// (INV-04 / INV-05). A second call — or any other settlement attempt — fails
+/// because the status is no longer `Disputed`.
+///
+/// # Errors
+/// - [`CommitmentNotFound`] – no escrow for the given commitment.
+/// - [`InvalidDisputeState`] – escrow is not in `Disputed` status (including
+///   an already-settled escrow), or the dispute timeout has not yet elapsed.
+/// - [`InvalidTimeout`] – the governance `dispute_timeout_secs` parameter is
+///   not configured (zero), so no deadline can be derived.
+pub fn resolve_timed_out_dispute(env: &Env, commitment: BytesN<32>) -> Result<(), QuickexError> {
+    let commitment_bytes: Bytes = commitment.clone().into();
+    let entry: EscrowEntry =
+        get_escrow(env, &commitment_bytes).ok_or(QuickexError::CommitmentNotFound)?;
+
+    // INV-05: terminal states are final — a settled escrow can never be
+    // settled a second time through this path.
+    if entry.status != EscrowStatus::Disputed {
+        return Err(QuickexError::InvalidDisputeState);
+    }
+
+    let timeout_secs = admin::get_dispute_timeout_secs(env);
+    if timeout_secs == 0 {
+        return Err(QuickexError::InvalidTimeout);
+    }
+
+    let now = env.ledger().timestamp();
+    let deadline = entry.disputed_at.saturating_add(timeout_secs);
+
+    // Arbiter retains exclusive authority until the deadline is reached.
+    if now < deadline {
+        return Err(QuickexError::InvalidDisputeState);
+    }
+
+    let elapsed = now.saturating_sub(entry.disputed_at);
+    let token_ref = entry.token.clone();
+    let owner_ref = entry.owner.clone();
+    let amount_paid = entry.amount_paid;
+
+    // Atomicity: transfer first so a failed transfer leaves the escrow
+    // `Disputed` and emits no timeout event.
+    let token_client = token::Client::new(env, &token_ref);
+    token_client.transfer(&env.current_contract_address(), &owner_ref, &amount_paid);
+
+    let mut updated = entry;
+    updated.status = EscrowStatus::Refunded;
+    put_escrow(env, &commitment_bytes, &updated);
+
+    events::publish_dispute_timed_out(
+        env,
+        commitment.clone(),
+        owner_ref.clone(),
+        amount_paid,
+        elapsed,
+    );
+    events::publish_escrow_refunded(
+        env,
+        owner_ref.clone(),
+        commitment.clone(),
+        token_ref.clone(),
+        amount_paid,
+    );
+    hook::invoke_hooks(
+        env,
+        HookEventKind::Refund,
+        &commitment,
+        owner_ref,
+        token_ref,
+        amount_paid,
         0,
     );
 
