@@ -1,9 +1,11 @@
 import { getQuickexApiBase } from "@/lib/api";
+import { createQuickexClient } from "@quickex/api-client";
 import { resolvePublicKey } from "@/lib/publicKey";
+import { logWarning } from "@/lib/logger";
 
 /**
  * Activity feed item as displayed in the dashboard.
- * Mirrors fields from the backend TransactionItemDto.
+ * Mirrors fields from the backend TransactionItem schema.
  */
 export interface ActivityFeedItem {
   id: string;
@@ -20,22 +22,13 @@ export interface ActivityFeedItem {
 }
 
 interface BackendTransactionItem {
-  amount: string;
-  asset: string;
-  memo?: string;
-  timestamp: string;
-  source: string;
-  destination: string;
-  status: "Success" | "Pending";
-  txHash: string;
-  pagingToken: string;
-  fee?: string;
-  ledger?: number;
-}
-
-interface BackendResponse {
-  items: BackendTransactionItem[];
-  nextCursor?: string;
+  amount?: string;
+  assetCode?: string | null;
+  memo?: string | null;
+  timestamp?: string;
+  sourceAccount?: string;
+  destinationAccount?: string | null;
+  hash?: string;
 }
 
 function simplifyAsset(asset: string): string {
@@ -70,17 +63,15 @@ function formatTimestamp(iso: string): string {
 
 function mapToActivityItem(item: BackendTransactionItem): ActivityFeedItem {
   return {
-    id: item.txHash,
-    amount: item.amount,
-    asset: simplifyAsset(item.asset),
+    id: item.hash ?? "",
+    amount: item.amount ?? "",
+    asset: simplifyAsset(item.assetCode ?? ""),
     memo: item.memo ?? null,
-    date: formatTimestamp(item.timestamp),
-    status: item.status === "Success" ? "Settled" : "Pending",
-    source: item.source,
-    destination: item.destination,
-    timestamp: item.timestamp,
-    fee: item.fee ?? null,
-    ledger: item.ledger ?? null,
+    date: formatTimestamp(item.timestamp ?? ""),
+    status: "Settled",
+    source: item.sourceAccount ?? "",
+    destination: item.destinationAccount ?? "",
+    timestamp: item.timestamp ?? "",
   };
 }
 
@@ -156,22 +147,29 @@ export async function fetchActivityFeed(
   cursor?: string,
   publicKey: string = resolvePublicKey(),
 ): Promise<ActivityFeedResponse> {
+  const publicKey = resolvePublicKey();
+  const client = createQuickexClient({ baseUrl: getQuickexApiBase() });
+
   try {
-    const url = new URL(`${getQuickexApiBase()}/payments/recent`);
-    url.searchParams.set("address", publicKey);
-    url.searchParams.set("limit", String(limit));
-    if (cursor) url.searchParams.set("cursor", cursor);
+    const { data, response } = await client.GET("/payments/recent", {
+      params: { query: { address: publicKey, limit } },
+    });
 
-    const res = await fetch(url.toString(), { method: "GET" });
-
-    if (!res.ok) {
-      throw new Error("Recent payments are temporarily unavailable.");
+    if (!response.ok) {
+      if (response.status >= 400 && response.status < 500) {
+        // Client error (e.g. bad public key) — return empty, not degraded
+        logWarning(
+          `Activity feed: client error ${response.status}, returning empty list`,
+        );
+        return { items: [], degraded: false };
+      }
+      throw new Error(
+        `Activity feed request failed with status ${response.status}`,
+      );
     }
 
-    const data = (await res.json()) as BackendResponse;
     return {
-      items: (data.items ?? []).map(mapToActivityItem),
-      nextCursor: data.nextCursor,
+      items: (data?.items ?? []).map(mapToActivityItem),
       degraded: false,
     };
   } catch (error) {

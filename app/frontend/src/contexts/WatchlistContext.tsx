@@ -1,6 +1,7 @@
 "use client";
 
 import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import { logError } from "@/lib/logger";
 
 export type WatchlistItem = {
   id: string;
@@ -37,7 +38,7 @@ export function WatchlistProvider({ children }: { children: ReactNode }) {
         setWatchlist(watchlistWithDates);
       }
     } catch (error) {
-      console.error('Failed to load watchlist from localStorage:', error);
+      logError('Failed to load watchlist from localStorage:', error);
     }
   }, []);
 
@@ -46,7 +47,7 @@ export function WatchlistProvider({ children }: { children: ReactNode }) {
     try {
       localStorage.setItem(WATCHLIST_STORAGE_KEY, JSON.stringify(watchlist));
     } catch (error) {
-      console.error('Failed to save watchlist to localStorage:', error);
+      logError('Failed to save watchlist to localStorage:', error);
     }
   }, [watchlist]);
 

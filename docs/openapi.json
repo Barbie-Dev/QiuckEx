@@ -114,34 +114,6 @@
     {
       "name": "feature-flags",
       "description": "Feature flag evaluation and admin management"
-    },
-    {
-      "name": "contacts",
-      "description": "Address-book contacts for the signed-in user."
-    },
-    {
-      "name": "crash-reporting",
-      "description": "User-controlled crash report export and retention settings."
-    },
-    {
-      "name": "dashboard-feed",
-      "description": "Aggregated activity feed for the web dashboard."
-    },
-    {
-      "name": "manifests",
-      "description": "Contract manifest comparison."
-    },
-    {
-      "name": "teams",
-      "description": "Team membership, invites, and ownership transfer."
-    },
-    {
-      "name": "transaction-timeline",
-      "description": "Per-transaction activity timeline."
-    },
-    {
-      "name": "indexer",
-      "description": "Soroban event indexer maintenance and replay."
     }
   ],
   "security": [
@@ -184,7 +156,7 @@
         ],
         "operationId": "getReadiness",
         "summary": "Readiness check",
-        "description": "Returns readiness status including dependency checks (Supabase, environment). Used for readiness probes.\n",
+        "description": "Returns readiness status including dependency checks (database, Horizon, Soroban RPC) with per-check timeouts. Used for readiness probes. Returns 503 when a critical dependency has hard-failed; degraded dependencies (e.g. timed out) are reported per-dependency and surface via the `degraded` flag while the service stays ready.\n",
         "security": [],
         "responses": {
           "200": {
@@ -545,6 +517,105 @@
         }
       }
     },
+    "/profile": {
+      "get": {
+        "tags": [
+          "profile"
+        ],
+        "operationId": "getProfile",
+        "summary": "Get the editable profile for a wallet",
+        "description": "Returns the presentation fields shown on the settings page. Works for a private profile too, since the owner still needs to see their own values.\n",
+        "parameters": [
+          {
+            "name": "username",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            },
+            "example": "alice_123"
+          },
+          {
+            "name": "publicKey",
+            "in": "query",
+            "required": true,
+            "description": "Stellar public key of the wallet that owns the profile",
+            "schema": {
+              "type": "string"
+            },
+            "example": "GBXGQ55IMY5OMHDMZV5ZLX5XNRM3MHZJXUIBZ4QKOW3S6GXQ2KJQ2Q"
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "The profile",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "description": "No such profile, or it is owned by a different wallet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "profile"
+        ],
+        "operationId": "updateProfile",
+        "summary": "Update the editable profile for a wallet",
+        "description": "Partial update. Omit a field to leave it unchanged; send null or an empty string to clear it. `username` locates the profile and is never renamed, because renaming cascades into `username_marketplace` and would delete the owner's listings.\n",
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateProfileRequest"
+              }
+            }
+          }
+        },
+        "responses": {
+          "200": {
+            "description": "The profile as persisted",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ProfileResponse"
+                }
+              }
+            }
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "404": {
+            "description": "No such profile, or it is owned by a different wallet",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/links/metadata": {
       "post": {
         "tags": [
@@ -552,19 +623,7 @@
         ],
         "operationId": "generateLinkMetadata",
         "summary": "Generate canonical link metadata",
-        "description": "Validates payment link parameters and generates canonical metadata. Concurrent or repeated requests with the same optional Idempotency-Key and payload share one generation and replay the original response for five minutes.",
-        "parameters": [
-          {
-            "name": "Idempotency-Key",
-            "in": "header",
-            "required": false,
-            "description": "16-128 url-safe characters. Concurrent or repeated requests with the same key and payload share one generation and replay the original response for five minutes.",
-            "schema": {
-              "type": "string",
-              "pattern": "^[A-Za-z0-9_-]{16,128}$"
-            }
-          }
-        ],
+        "description": "Validates payment link parameters and generates canonical metadata.",
         "requestBody": {
           "required": true,
           "content": {
@@ -596,32 +655,6 @@
           },
           "400": {
             "$ref": "#/components/responses/BadRequest"
-          },
-          "409": {
-            "description": "IDEMPOTENCY_CONFLICT or INVALID_IDEMPOTENCY_KEY",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "object",
-                  "properties": {
-                    "code": {
-                      "type": "string",
-                      "enum": [
-                        "IDEMPOTENCY_CONFLICT",
-                        "INVALID_IDEMPOTENCY_KEY"
-                      ]
-                    },
-                    "message": {
-                      "type": "string"
-                    }
-                  },
-                  "required": [
-                    "code",
-                    "message"
-                  ]
-                }
-              }
-            }
           },
           "429": {
             "$ref": "#/components/responses/RateLimit"
@@ -708,7 +741,7 @@
         }
       }
     },
-    "/links/scan": {
+    "/scam-alerts/scan": {
       "post": {
         "tags": [
           "scam-alerts"
@@ -1219,15 +1252,13 @@
         ],
         "operationId": "getRecentPayments",
         "summary": "Fetch recent payments for an address",
-        "description": "Returns read-only Stellar payment operations newest first. Use nextCursor to fetch the next page; requests are safe to retry.",
         "parameters": [
           {
             "name": "address",
             "in": "query",
             "required": true,
             "schema": {
-              "type": "string",
-              "pattern": "^G[A-Z2-7]{55}$"
+              "type": "string"
             }
           },
           {
@@ -1243,19 +1274,8 @@
             "in": "query",
             "schema": {
               "type": "integer",
-              "minimum": 1,
-              "maximum": 200,
               "default": 20
             }
-          },
-          {
-            "name": "cursor",
-            "in": "query",
-            "schema": {
-              "type": "string",
-              "pattern": "^\\d{1,40}$"
-            },
-            "description": "Horizon paging token returned as nextCursor by the previous page"
           }
         ],
         "responses": {
@@ -1271,27 +1291,11 @@
                       "items": {
                         "$ref": "#/components/schemas/TransactionItem"
                       }
-                    },
-                    "nextCursor": {
-                      "type": "string",
-                      "nullable": true
                     }
                   }
                 }
               }
             }
-          },
-          "400": {
-            "description": "Validation error or expired Horizon cursor"
-          },
-          "401": {
-            "description": "Invalid optional API key"
-          },
-          "404": {
-            "description": "Stellar account not found"
-          },
-          "503": {
-            "description": "Horizon dependency unavailable"
           }
         }
       }
@@ -2109,65 +2113,6 @@
         }
       }
     },
-    "/notifications/preferences": {
-      "get": {
-        "tags": [
-          "Notifications"
-        ],
-        "operationId": "getCurrentPreferences",
-        "summary": "Get notification preferences for the authenticated user",
-        "responses": {
-          "200": {
-            "description": "Current notification preferences",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/NotificationPreference"
-                  }
-                }
-              }
-            }
-          }
-        }
-      },
-      "patch": {
-        "tags": [
-          "Notifications"
-        ],
-        "operationId": "updateCurrentPreferences",
-        "summary": "Update notification preferences for the authenticated user",
-        "requestBody": {
-          "required": true,
-          "content": {
-            "application/json": {
-              "schema": {
-                "$ref": "#/components/schemas/UpdateNotificationPreferences"
-              }
-            }
-          }
-        },
-        "responses": {
-          "200": {
-            "description": "Updated notification preferences",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "type": "array",
-                  "items": {
-                    "$ref": "#/components/schemas/NotificationPreference"
-                  }
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "At least one channel must remain enabled"
-          }
-        }
-      }
-    },
     "/notifications/preferences/{publicKey}/{channel}": {
       "delete": {
         "tags": [
@@ -2192,7 +2137,6 @@
               "type": "string",
               "enum": [
                 "email",
-                "telegram",
                 "push",
                 "webhook"
               ]
@@ -2700,9 +2644,32 @@
         ],
         "operationId": "handleKycCallback",
         "summary": "Handle KYC redirects",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Anchor-Signature",
+            "schema": {
+              "type": "string"
+            },
+            "required": false,
+            "description": "HMAC-SHA256 signature of the payload (e.g. sha256=<hex>)"
+          },
+          {
+            "in": "header",
+            "name": "X-Anchor-Secret",
+            "schema": {
+              "type": "string"
+            },
+            "required": false,
+            "description": "Shared secret issued to the anchor"
+          }
+        ],
         "responses": {
           "200": {
             "description": "Callback processed"
+          },
+          "401": {
+            "description": "Missing or invalid webhook signature or secret"
           }
         }
       }
@@ -2714,9 +2681,32 @@
         ],
         "operationId": "updateTransactionStatus",
         "summary": "Handle transaction status updates",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "X-Anchor-Signature",
+            "schema": {
+              "type": "string"
+            },
+            "required": false,
+            "description": "HMAC-SHA256 signature of the payload (e.g. sha256=<hex>)"
+          },
+          {
+            "in": "header",
+            "name": "X-Anchor-Secret",
+            "schema": {
+              "type": "string"
+            },
+            "required": false,
+            "description": "Shared secret issued to the anchor"
+          }
+        ],
         "responses": {
           "200": {
             "description": "Status updated"
+          },
+          "401": {
+            "description": "Missing or invalid webhook signature or secret"
           }
         }
       }
@@ -3073,6 +3063,9 @@
         "responses": {
           "200": {
             "description": "Worker status and last report"
+          },
+          "503": {
+            "$ref": "#/components/responses/IndexerLagging"
           }
         }
       }
@@ -3090,6 +3083,9 @@
           },
           "409": {
             "description": "Already running"
+          },
+          "503": {
+            "$ref": "#/components/responses/IndexerLagging"
           }
         }
       }
@@ -3117,6 +3113,9 @@
           },
           "409": {
             "description": "Backfill already running"
+          },
+          "503": {
+            "$ref": "#/components/responses/IndexerLagging"
           }
         }
       }
@@ -3131,6 +3130,205 @@
         "responses": {
           "200": {
             "description": "Backfill progress"
+          },
+          "503": {
+            "$ref": "#/components/responses/IndexerLagging"
+          }
+        }
+      }
+    },
+    "/transaction-timeline": {
+      "get": {
+        "tags": [
+          "transaction-timeline"
+        ],
+        "operationId": "getTransactionTimeline",
+        "summary": "Get the aggregated timeline for a transaction",
+        "description": "Every event kind on this route is read from indexed tables, so a partially-written timeline would read as \"this transaction did fewer things than it did\". The route therefore fails closed while the indexer is behind.\n",
+        "parameters": [
+          {
+            "name": "txHash",
+            "in": "query",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "address",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Ordered timeline (may be partial when a source fails)"
+          },
+          "503": {
+            "$ref": "#/components/responses/IndexerLagging"
+          }
+        }
+      }
+    },
+    "/dashboard-feed": {
+      "get": {
+        "tags": [
+          "dashboard-feed"
+        ],
+        "operationId": "getDashboardFeed",
+        "summary": "Get the unified activity feed",
+        "description": "The feed is a browse surface ordered newest-first, so it is served while lagging and annotated with the staleness headers rather than rejected.\n",
+        "responses": {
+          "200": {
+            "description": "Activity feed",
+            "headers": {
+              "X-QuickEx-Indexer-Lag-Ledgers": {
+                "$ref": "#/components/headers/IndexerLagLedgers"
+              },
+              "X-QuickEx-Indexer-Last-Ledger": {
+                "$ref": "#/components/headers/IndexerLastLedger"
+              }
+            }
+          },
+          "503": {
+            "$ref": "#/components/responses/IndexerLagging"
+          }
+        }
+      }
+    },
+    "/v1/receipts/tx/{txHash}": {
+      "get": {
+        "tags": [
+          "Receipts"
+        ],
+        "operationId": "getReceiptByTxHash",
+        "summary": "Get a normalized receipt by transaction hash",
+        "parameters": [
+          {
+            "name": "txHash",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "operationIndex",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 0,
+              "minimum": 0
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Receipt",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReceiptResponse"
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/v1/receipts/address/{address}": {
+      "get": {
+        "tags": [
+          "Receipts"
+        ],
+        "operationId": "getReceiptsByAddress",
+        "summary": "List normalized receipts for an address",
+        "parameters": [
+          {
+            "name": "address",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "type",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "payment",
+                "refund",
+                "contract_action"
+              ]
+            }
+          },
+          {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "success",
+                "pending",
+                "failed"
+              ]
+            }
+          },
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20,
+              "minimum": 1
+            }
+          },
+          {
+            "name": "cursor",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Receipt list",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ReceiptListResponse"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/receipts/verify-hash": {
+      "post": {
+        "tags": [
+          "receipts"
+        ],
+        "operationId": "verifyReceiptHash",
+        "summary": "Verify a receipt hash against canonical inputs",
+        "description": "Deliberately not protected by the indexer lag guard: it is a pure function of the caller's own body, so indexer state cannot make its answer wrong, and callers must be able to verify integrity precisely when the indexer is misbehaving.\n",
+        "responses": {
+          "200": {
+            "description": "Hash comparison result"
           }
         }
       }
@@ -3721,236 +3919,109 @@
         }
       }
     },
-    "/contacts": {},
-    "/contacts/:id": {
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string"
-          }
-        }
-      ],
-      "patch": {
-        "tags": [
-          "contacts"
-        ],
-        "operationId": "updateContact",
-        "summary": "Update a contact",
-        "description": "Renames or re-addresses a stored contact. The contact list is per user.",
-        "responses": {
-          "200": {
-            "description": "Contact updated",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Contact"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Contact not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      },
-      "delete": {
-        "tags": [
-          "contacts"
-        ],
-        "operationId": "deleteContact",
-        "summary": "Delete a contact",
-        "description": "Removes a contact from the signed-in user address book.",
-        "responses": {
-          "204": {
-            "description": "Contact deleted"
-          },
-          "404": {
-            "description": "Contact not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/crash-reporting/settings/{userId}": {
-      "parameters": [
-        {
-          "name": "userId",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string"
-          }
-        }
-      ],
+    "/contracts/registry": {
       "get": {
         "tags": [
-          "crash-reporting"
+          "contracts"
         ],
-        "operationId": "getCrashReportingSettings",
-        "summary": "Read crash-reporting settings",
-        "description": "Returns whether crash reporting is enabled for a user.",
-        "responses": {
-          "200": {
-            "description": "Settings",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CrashReportingSettings"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "User not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
+        "operationId": "getContractRegistry",
+        "summary": "Fetch the authoritative contract registry for the active network",
+        "description": "Returns the contract registry with an ETag header for change detection. Send If-None-Match with a prior ETag to get a 304 Not Modified response.",
+        "parameters": [
+          {
+            "name": "If-None-Match",
+            "in": "header",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
-        }
-      },
-      "put": {
-        "tags": [
-          "crash-reporting"
         ],
-        "operationId": "updateCrashReportingSettings",
-        "summary": "Update crash-reporting settings",
-        "description": "Enables or disables crash reporting for a user.",
         "responses": {
           "200": {
-            "description": "Settings updated",
+            "description": "Registry",
+            "headers": {
+              "ETag": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/CrashReportingSettings"
+                  "$ref": "#/components/schemas/ContractRegistryResponse"
                 }
               }
             }
           },
-          "404": {
-            "description": "User not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
+          "304": {
+            "description": "Registry unchanged since last poll"
           }
         }
       }
     },
-    "/crash-reporting/export/{userId}": {
-      "parameters": [
-        {
-          "name": "userId",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string"
-          }
-        }
-      ],
+    "/notifications/in-app": {
       "get": {
         "tags": [
-          "crash-reporting"
+          "Notifications"
         ],
-        "operationId": "exportCrashReports",
-        "summary": "Export stored crash reports",
-        "description": "Streams the stored crash reports for a user as a downloadable export.",
-        "responses": {
-          "200": {
-            "description": "Export produced"
-          },
-          "404": {
-            "description": "User not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/crash-reporting/reports/{userId}": {
-      "parameters": [
-        {
-          "name": "userId",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string"
-          }
-        }
-      ],
-      "get": {
-        "tags": [
-          "crash-reporting"
-        ],
-        "operationId": "listCrashReports",
-        "summary": "List crash reports",
-        "description": "Lists stored crash reports for a user, newest first.",
-        "responses": {
-          "200": {
-            "description": "Reports",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/CrashReportList"
-                }
-              }
+        "operationId": "getInAppNotifications",
+        "summary": "Get in-app notifications for the authenticated user",
+        "parameters": [
+          {
+            "name": "page",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 1
             }
           },
-          "404": {
-            "description": "User not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "default": 20
             }
+          },
+          {
+            "name": "publicKey",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
+            },
+            "description": "Wallet public key (used by clients that resolve identity client-side)."
           }
-        }
-      }
-    },
-    "/dashboard-feed": {
-      "get": {
-        "tags": [
-          "dashboard-feed"
         ],
-        "operationId": "getDashboardFeed",
-        "summary": "Dashboard activity feed",
-        "description": "Returns the recent cross-module activity shown on the dashboard.",
         "responses": {
           "200": {
-            "description": "Feed",
+            "description": "Array of in-app notifications",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/DashboardFeed"
+                  "oneOf": [
+                    {
+                      "type": "array",
+                      "items": {
+                        "$ref": "#/components/schemas/InAppNotification"
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "properties": {
+                        "data": {
+                          "type": "array",
+                          "items": {
+                            "$ref": "#/components/schemas/InAppNotification"
+                          }
+                        }
+                      }
+                    }
+                  ]
                 }
               }
             }
@@ -3958,31 +4029,30 @@
         }
       }
     },
-    "/manifests/diff": {
+    "/notifications/in-app/{id}/read": {
       "post": {
         "tags": [
-          "manifests"
+          "Notifications"
         ],
-        "operationId": "diffManifests",
-        "summary": "Diff two contract manifests",
-        "description": "Compares two contract manifests and returns their differences.",
+        "operationId": "markInAppNotificationRead",
+        "summary": "Mark a notification as read",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
         "responses": {
           "200": {
-            "description": "Difference",
+            "description": "Read result",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ManifestDiff"
-                }
-              }
-            }
-          },
-          "400": {
-            "description": "Malformed manifest",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/InAppReadResponse"
                 }
               }
             }
@@ -3990,479 +4060,30 @@
         }
       }
     },
-    "/teams/join": {
+    "/notifications/in-app/read-all": {
       "post": {
         "tags": [
-          "teams"
+          "Notifications"
         ],
-        "operationId": "joinTeam",
-        "summary": "Join a team via invite link",
-        "description": "Redeems an invite link and adds the caller as a team member.",
-        "responses": {
-          "201": {
-            "description": "Joined",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Team"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Invite not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
+        "operationId": "markAllInAppNotificationsRead",
+        "summary": "Mark all notifications as read",
+        "parameters": [
+          {
+            "name": "publicKey",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string"
             }
           }
-        }
-      }
-    },
-    "/teams/{id}": {
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string"
-          }
-        }
-      ],
-      "get": {
-        "tags": [
-          "teams"
         ],
-        "operationId": "getTeam",
-        "summary": "Get a team",
-        "description": "Returns a team by id.",
         "responses": {
           "200": {
-            "description": "Team",
+            "description": "Read result",
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/Team"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Team not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      },
-      "delete": {
-        "tags": [
-          "teams"
-        ],
-        "operationId": "deleteTeam",
-        "summary": "Delete a team",
-        "description": "Deletes a team and its membership records.",
-        "responses": {
-          "204": {
-            "description": "Team deleted"
-          },
-          "404": {
-            "description": "Team not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/teams/{id}/members": {
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string"
-          }
-        }
-      ],
-      "get": {
-        "tags": [
-          "teams"
-        ],
-        "operationId": "listTeamMembers",
-        "summary": "List team members",
-        "description": "Lists members of a team and their roles.",
-        "responses": {
-          "200": {
-            "description": "Members",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TeamMemberList"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Team not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      },
-      "post": {
-        "tags": [
-          "teams"
-        ],
-        "operationId": "addTeamMember",
-        "summary": "Add a team member",
-        "description": "Adds a member to a team by public key.",
-        "responses": {
-          "201": {
-            "description": "Member added",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TeamMember"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Team not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/teams/{id}/members/{memberId}/role": {
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string"
-          }
-        },
-        {
-          "name": "memberId",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string"
-          }
-        }
-      ],
-      "put": {
-        "tags": [
-          "teams"
-        ],
-        "operationId": "setTeamMemberRole",
-        "summary": "Set a member role",
-        "description": "Changes a team member role.",
-        "responses": {
-          "200": {
-            "description": "Role updated",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TeamMember"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Member not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/teams/{id}/members/{memberId}": {
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string"
-          }
-        },
-        {
-          "name": "memberId",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string"
-          }
-        }
-      ],
-      "delete": {
-        "tags": [
-          "teams"
-        ],
-        "operationId": "removeTeamMember",
-        "summary": "Remove a team member",
-        "description": "Removes a member from a team.",
-        "responses": {
-          "204": {
-            "description": "Member removed"
-          },
-          "404": {
-            "description": "Member not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/teams/{id}/invite-link": {
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string"
-          }
-        }
-      ],
-      "post": {
-        "tags": [
-          "teams"
-        ],
-        "operationId": "createTeamInviteLink",
-        "summary": "Create an invite link",
-        "description": "Mints a shareable invite link for the team.",
-        "responses": {
-          "201": {
-            "description": "Invite link",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TeamInviteLink"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Team not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/teams/{id}/transfer-ownership": {
-      "parameters": [
-        {
-          "name": "id",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string"
-          }
-        }
-      ],
-      "post": {
-        "tags": [
-          "teams"
-        ],
-        "operationId": "transferTeamOwnership",
-        "summary": "Transfer team ownership",
-        "description": "Transfers ownership to another member. Requires the current owner.",
-        "responses": {
-          "200": {
-            "description": "Ownership transferred",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/Team"
-                }
-              }
-            }
-          },
-          "403": {
-            "description": "Not the team owner",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/transaction-timeline": {
-      "get": {
-        "tags": [
-          "transaction-timeline"
-        ],
-        "operationId": "getTransactionTimeline",
-        "summary": "Transaction timeline",
-        "description": "Returns the ordered activity timeline for a transaction hash.",
-        "responses": {
-          "200": {
-            "description": "Timeline",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/TransactionTimeline"
-                }
-              }
-            }
-          },
-          "404": {
-            "description": "Transaction not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/indexer/reindex": {
-      "post": {
-        "tags": [
-          "indexer"
-        ],
-        "operationId": "reindex",
-        "summary": "Re-run the indexer",
-        "description": "Replays Soroban events from a checkpoint. Admin scoped.",
-        "responses": {
-          "202": {
-            "description": "Reindex scheduled"
-          }
-        }
-      }
-    },
-    "/indexer/unparsed-events": {
-      "get": {
-        "tags": [
-          "indexer"
-        ],
-        "operationId": "listUnparsedSorobanEvents",
-        "summary": "List unparsed Soroban events",
-        "description": "Lists events the indexer could not decode, for operator review.",
-        "responses": {
-          "200": {
-            "description": "Events",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/UnparsedSorobanEventList"
-                }
-              }
-            }
-          }
-        }
-      }
-    },
-    "/indexer/unparsed-events/replay": {
-      "post": {
-        "tags": [
-          "indexer"
-        ],
-        "operationId": "replayUnparsedSorobanEvents",
-        "summary": "Replay unparsed events",
-        "description": "Replays the stored unparsed events. Admin scoped.",
-        "responses": {
-          "202": {
-            "description": "Replay scheduled"
-          }
-        }
-      }
-    },
-    "/indexer/unparsed-events/replay/batch": {
-      "post": {
-        "tags": [
-          "indexer"
-        ],
-        "operationId": "replayUnparsedSorobanEventsBatch",
-        "summary": "Replay unparsed events in batches",
-        "description": "Replays unparsed events in bounded batches. Admin scoped.",
-        "responses": {
-          "202": {
-            "description": "Replay scheduled"
-          }
-        }
-      }
-    },
-    "/indexer/unparsed-events/{pagingToken}/replay": {
-      "parameters": [
-        {
-          "name": "pagingToken",
-          "in": "path",
-          "required": true,
-          "schema": {
-            "type": "string"
-          }
-        }
-      ],
-      "post": {
-        "tags": [
-          "indexer"
-        ],
-        "operationId": "replayUnparsedSorobanEvent",
-        "summary": "Replay a single unparsed event",
-        "description": "Replays one unparsed event by paging token. Admin scoped.",
-        "responses": {
-          "202": {
-            "description": "Replay scheduled"
-          },
-          "404": {
-            "description": "Event not found",
-            "content": {
-              "application/json": {
-                "schema": {
-                  "$ref": "#/components/schemas/ErrorResponse"
+                  "$ref": "#/components/schemas/InAppReadResponse"
                 }
               }
             }
@@ -4521,9 +4142,204 @@
             }
           }
         }
+      },
+      "IndexerLagging": {
+        "description": "The indexer is more than INDEXER_LAG_THRESHOLD_LEDGERS behind the network, so this route cannot return a trustworthy answer right now. Retry after the number of seconds in the `Retry-After` header (60s, matching the indexer lag poll interval).\n",
+        "headers": {
+          "Retry-After": {
+            "description": "Seconds to wait before retrying.",
+            "schema": {
+              "type": "integer",
+              "example": 60
+            }
+          },
+          "X-QuickEx-Indexer-Lag-Ledgers": {
+            "$ref": "#/components/headers/IndexerLagLedgers"
+          },
+          "X-QuickEx-Indexer-Last-Ledger": {
+            "$ref": "#/components/headers/IndexerLastLedger"
+          }
+        },
+        "content": {
+          "application/json": {
+            "schema": {
+              "$ref": "#/components/schemas/ErrorResponse"
+            },
+            "example": {
+              "error": {
+                "code": "INDEXER_LAGGING",
+                "message": "Indexer is currently lagging behind the network. Risky operations are temporarily disabled. Please retry later.",
+                "details": {
+                  "currentNetworkLedger": 5000,
+                  "lastIndexedLedger": 1000,
+                  "lagLedgers": 4000,
+                  "thresholdLedgers": 100,
+                  "retryAfterSeconds": 60
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "headers": {
+      "IndexerLagLedgers": {
+        "description": "How many ledgers the indexer was behind when this response was produced. Only present while lag exceeds the configured threshold.\n",
+        "schema": {
+          "type": "integer",
+          "example": 4000
+        }
+      },
+      "IndexerLastLedger": {
+        "description": "The last ledger the indexer had processed when this response was produced. Only present while lag exceeds the configured threshold.\n",
+        "schema": {
+          "type": "integer",
+          "example": 1000
+        }
       }
     },
     "schemas": {
+      "ProfileCustomization": {
+        "type": "object",
+        "properties": {
+          "primaryColor": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^#[0-9a-fA-F]{6}$",
+            "example": "#6366f1",
+            "description": "Accent colour, or null to use the app default"
+          },
+          "avatarUrl": {
+            "type": "string",
+            "format": "uri",
+            "nullable": true,
+            "example": "https://cdn.example.com/avatar/alice.png",
+            "description": "Absolute https avatar URL, or null for the initial avatar"
+          },
+          "bio": {
+            "type": "string",
+            "maxLength": 160,
+            "nullable": true,
+            "example": "Building the future of payments on Stellar"
+          },
+          "twitterHandle": {
+            "type": "string",
+            "maxLength": 15,
+            "nullable": true,
+            "example": "stellarorg",
+            "description": "Without the leading @"
+          },
+          "discordHandle": {
+            "type": "string",
+            "maxLength": 32,
+            "nullable": true,
+            "example": "user#1234"
+          },
+          "githubHandle": {
+            "type": "string",
+            "maxLength": 39,
+            "nullable": true,
+            "example": "stellar",
+            "description": "Without the leading @"
+          }
+        }
+      },
+      "ProfileResponse": {
+        "allOf": [
+          {
+            "$ref": "#/components/schemas/ProfileCustomization"
+          },
+          {
+            "type": "object",
+            "required": [
+              "id",
+              "username",
+              "publicKey",
+              "isPublic",
+              "createdAt"
+            ],
+            "properties": {
+              "id": {
+                "type": "string",
+                "format": "uuid"
+              },
+              "username": {
+                "type": "string",
+                "example": "alice_123"
+              },
+              "publicKey": {
+                "type": "string",
+                "description": "Stellar public key of the wallet that owns the profile",
+                "example": "GBXGQ55IMY5OMHDMZV5ZLX5XNRM3MHZJXUIBZ4QKOW3S6GXQ2KJQ2Q"
+              },
+              "isPublic": {
+                "type": "boolean",
+                "example": true
+              },
+              "createdAt": {
+                "type": "string",
+                "format": "date-time"
+              }
+            }
+          }
+        ]
+      },
+      "UpdateProfileRequest": {
+        "type": "object",
+        "required": [
+          "username",
+          "publicKey"
+        ],
+        "properties": {
+          "username": {
+            "type": "string",
+            "description": "Locates the profile. Never renames it.",
+            "example": "alice_123"
+          },
+          "publicKey": {
+            "type": "string",
+            "description": "Stellar public key of the wallet that owns the profile",
+            "example": "GBXGQ55IMY5OMHDMZV5ZLX5XNRM3MHZJXUIBZ4QKOW3S6GXQ2KJQ2Q"
+          },
+          "primaryColor": {
+            "type": "string",
+            "nullable": true,
+            "pattern": "^#[0-9a-fA-F]{6}$",
+            "example": "#6366f1",
+            "description": "Omit to leave unchanged; null or \"\" to clear"
+          },
+          "avatarUrl": {
+            "type": "string",
+            "format": "uri",
+            "nullable": true,
+            "description": "Omit to leave unchanged; null or \"\" to clear"
+          },
+          "bio": {
+            "type": "string",
+            "maxLength": 160,
+            "nullable": true,
+            "description": "Omit to leave unchanged; null or \"\" to clear"
+          },
+          "twitterHandle": {
+            "type": "string",
+            "maxLength": 15,
+            "nullable": true,
+            "description": "Omit to leave unchanged; null or \"\" to clear"
+          },
+          "discordHandle": {
+            "type": "string",
+            "maxLength": 32,
+            "nullable": true,
+            "description": "Omit to leave unchanged; null or \"\" to clear"
+          },
+          "githubHandle": {
+            "type": "string",
+            "maxLength": 39,
+            "nullable": true,
+            "description": "Omit to leave unchanged; null or \"\" to clear"
+          }
+        }
+      },
       "ErrorResponse": {
         "type": "object",
         "properties": {
@@ -4574,14 +4390,67 @@
           }
         }
       },
+      "ReadyCheck": {
+        "type": "object",
+        "properties": {
+          "name": {
+            "type": "string",
+            "example": "horizon"
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "up",
+              "degraded",
+              "down"
+            ],
+            "example": "up"
+          },
+          "latency": {
+            "type": "string",
+            "example": "125ms"
+          },
+          "details": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "lastSuccess": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "error": {
+            "type": "string",
+            "example": "Connection timeout"
+          },
+          "lagSeconds": {
+            "type": "integer",
+            "example": 5
+          }
+        }
+      },
       "ReadyResponse": {
         "type": "object",
         "properties": {
           "ready": {
-            "type": "boolean"
+            "type": "boolean",
+            "example": true
+          },
+          "degraded": {
+            "type": "boolean",
+            "example": false,
+            "description": "True when a critical dependency is degraded but none have hard-failed"
+          },
+          "timestamp": {
+            "type": "string",
+            "format": "date-time"
           },
           "checks": {
-            "type": "object"
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/ReadyCheck"
+            }
           }
         }
       },
@@ -6041,7 +5910,6 @@
             "type": "string",
             "enum": [
               "email",
-              "telegram",
               "push",
               "webhook"
             ]
@@ -6084,7 +5952,6 @@
             "type": "string",
             "enum": [
               "email",
-              "telegram",
               "push",
               "webhook"
             ]
@@ -6113,20 +5980,6 @@
           },
           "enabled": {
             "type": "boolean"
-          }
-        }
-      },
-      "UpdateNotificationPreferences": {
-        "type": "object",
-        "required": [
-          "preferences"
-        ],
-        "properties": {
-          "preferences": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/UpsertNotificationPreference"
-            }
           }
         }
       },
@@ -6495,103 +6348,118 @@
           }
         }
       },
-      "Contact": {
+      "ContractSchemaCompatibility": {
+        "type": "object",
+        "required": [
+          "min",
+          "max"
+        ],
+        "properties": {
+          "min": {
+            "type": "string"
+          },
+          "max": {
+            "type": "string"
+          }
+        }
+      },
+      "ContractRegistryEntry": {
         "type": "object",
         "properties": {
           "id": {
             "type": "string"
           },
-          "name": {
+          "wasmHash": {
             "type": "string"
           },
-          "address": {
+          "version": {
+            "type": "number"
+          },
+          "contractVersion": {
+            "type": "number"
+          },
+          "schemaVersion": {
             "type": "string"
           },
-          "createdAt": {
+          "schemaCompatibility": {
+            "$ref": "#/components/schemas/ContractSchemaCompatibility"
+          },
+          "networkPassphrase": {
+            "type": "string"
+          },
+          "deploymentId": {
+            "type": "string"
+          },
+          "initParams": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "metadata": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "contractId": {
+            "type": "string"
+          },
+          "previousContractId": {
+            "type": "string"
+          },
+          "effectiveLedger": {
+            "type": "number",
+            "nullable": true
+          },
+          "effectiveTime": {
             "type": "string",
-            "format": "date-time"
+            "nullable": true
           }
-        }
+        },
+        "additionalProperties": true
       },
-      "CrashReportingSettings": {
+      "ContractRegistryResponse": {
         "type": "object",
+        "required": [
+          "network",
+          "etag",
+          "version",
+          "authoritative",
+          "data"
+        ],
         "properties": {
-          "userId": {
+          "network": {
             "type": "string"
           },
-          "enabled": {
+          "etag": {
+            "type": "string"
+          },
+          "version": {
+            "type": "number"
+          },
+          "authoritative": {
             "type": "boolean"
           },
-          "retentionDays": {
-            "type": "integer"
-          }
-        }
-      },
-      "CrashReportList": {
-        "type": "object",
-        "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "object"
+          "data": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/components/schemas/ContractRegistryEntry"
             }
           }
         }
       },
-      "DashboardFeed": {
+      "InAppNotification": {
         "type": "object",
-        "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "object"
-            }
-          },
-          "generatedAt": {
-            "type": "string",
-            "format": "date-time"
-          }
-        }
-      },
-      "ManifestDiff": {
-        "type": "object",
-        "properties": {
-          "added": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "removed": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          },
-          "changed": {
-            "type": "array",
-            "items": {
-              "type": "string"
-            }
-          }
-        }
-      },
-      "Team": {
-        "type": "object",
-        "properties": {
-          "id": {
-            "type": "string"
-          },
-          "name": {
-            "type": "string"
-          },
-          "ownerPublicKey": {
-            "type": "string"
-          }
-        }
-      },
-      "TeamMember": {
-        "type": "object",
+        "required": [
+          "id",
+          "publicKey",
+          "eventType",
+          "eventId",
+          "title",
+          "body",
+          "read",
+          "createdAt"
+        ],
         "properties": {
           "id": {
             "type": "string"
@@ -6599,65 +6467,291 @@
           "publicKey": {
             "type": "string"
           },
-          "role": {
-            "type": "string",
-            "enum": [
-              "owner",
-              "admin",
-              "member"
-            ]
-          }
-        }
-      },
-      "TeamMemberList": {
-        "type": "object",
-        "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "$ref": "#/components/schemas/TeamMember"
-            }
-          }
-        }
-      },
-      "TeamInviteLink": {
-        "type": "object",
-        "properties": {
-          "token": {
+          "eventType": {
             "type": "string"
           },
-          "expiresAt": {
-            "type": "string",
-            "format": "date-time"
-          }
-        }
-      },
-      "TransactionTimeline": {
-        "type": "object",
-        "properties": {
-          "transactionHash": {
+          "eventId": {
             "type": "string"
           },
-          "events": {
-            "type": "array",
-            "items": {
-              "type": "object"
-            }
+          "title": {
+            "type": "string"
+          },
+          "body": {
+            "type": "string"
+          },
+          "read": {
+            "type": "boolean"
+          },
+          "metadata": {
+            "type": "object",
+            "nullable": true,
+            "additionalProperties": true
+          },
+          "createdAt": {
+            "type": "string"
           }
         }
       },
-      "UnparsedSorobanEventList": {
+      "InAppReadResponse": {
         "type": "object",
         "properties": {
-          "items": {
-            "type": "array",
-            "items": {
-              "type": "object"
-            }
+          "success": {
+            "type": "boolean"
           },
-          "nextPagingToken": {
+          "unreadCount": {
+            "type": "number"
+          },
+          "syncedAt": {
+            "type": "string"
+          }
+        }
+      },
+      "ReceiptParty": {
+        "type": "object",
+        "properties": {
+          "address": {
             "type": "string",
             "nullable": true
+          },
+          "username": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "ReceiptAsset": {
+        "type": "object",
+        "properties": {
+          "type": {
+            "type": "string",
+            "enum": [
+              "native",
+              "credit_alphanum4",
+              "credit_alphanum12"
+            ]
+          },
+          "code": {
+            "type": "string"
+          },
+          "issuer": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "ReceiptFee": {
+        "type": "object",
+        "properties": {
+          "baseFeeSatoshis": {
+            "type": "string"
+          },
+          "totalFeeSatoshis": {
+            "type": "string"
+          },
+          "feeXlm": {
+            "type": "string"
+          }
+        }
+      },
+      "ReceiptContract": {
+        "type": "object",
+        "nullable": true,
+        "properties": {
+          "contractId": {
+            "type": "string"
+          },
+          "functionName": {
+            "type": "string"
+          },
+          "args": {
+            "type": "object",
+            "additionalProperties": true
+          },
+          "returnValue": {
+            "type": "string",
+            "nullable": true
+          },
+          "resources": {
+            "type": "object",
+            "nullable": true,
+            "additionalProperties": true
+          },
+          "receiptReference": {
+            "type": "string"
+          }
+        }
+      },
+      "ReceiptDiagnostic": {
+        "type": "object",
+        "properties": {
+          "errorCode": {
+            "type": "string",
+            "nullable": true
+          },
+          "errorMessage": {
+            "type": "string",
+            "nullable": true
+          },
+          "resultXdr": {
+            "type": "string",
+            "nullable": true
+          },
+          "envelopeXdr": {
+            "type": "string",
+            "nullable": true
+          }
+        }
+      },
+      "NormalizedReceipt": {
+        "type": "object",
+        "required": [
+          "receiptId",
+          "receiptHash",
+          "txHash",
+          "operationIndex",
+          "type",
+          "status",
+          "createdAt",
+          "updatedAt",
+          "sender",
+          "asset",
+          "amount",
+          "displayAmount",
+          "memoType",
+          "fee",
+          "diagnostic",
+          "network",
+          "explorerUrl"
+        ],
+        "properties": {
+          "receiptId": {
+            "type": "string"
+          },
+          "receiptHash": {
+            "type": "string"
+          },
+          "txHash": {
+            "type": "string"
+          },
+          "operationIndex": {
+            "type": "number"
+          },
+          "type": {
+            "type": "string",
+            "enum": [
+              "payment",
+              "refund",
+              "contract_action"
+            ]
+          },
+          "status": {
+            "type": "string",
+            "enum": [
+              "success",
+              "pending",
+              "failed"
+            ]
+          },
+          "receiptReference": {
+            "type": "string",
+            "nullable": true
+          },
+          "createdAt": {
+            "type": "string"
+          },
+          "updatedAt": {
+            "type": "string"
+          },
+          "ledger": {
+            "type": "number",
+            "nullable": true
+          },
+          "sender": {
+            "$ref": "#/components/schemas/ReceiptParty"
+          },
+          "receiver": {
+            "allOf": [
+              {
+                "$ref": "#/components/schemas/ReceiptParty"
+              }
+            ],
+            "nullable": true
+          },
+          "asset": {
+            "$ref": "#/components/schemas/ReceiptAsset"
+          },
+          "amount": {
+            "type": "string"
+          },
+          "displayAmount": {
+            "type": "string"
+          },
+          "memo": {
+            "type": "string",
+            "nullable": true
+          },
+          "memoType": {
+            "type": "string",
+            "enum": [
+              "text",
+              "id",
+              "hash",
+              "return",
+              "none"
+            ]
+          },
+          "fee": {
+            "$ref": "#/components/schemas/ReceiptFee"
+          },
+          "contract": {
+            "$ref": "#/components/schemas/ReceiptContract"
+          },
+          "diagnostic": {
+            "$ref": "#/components/schemas/ReceiptDiagnostic"
+          },
+          "network": {
+            "type": "string",
+            "enum": [
+              "testnet",
+              "mainnet"
+            ]
+          },
+          "explorerUrl": {
+            "type": "string"
+          }
+        }
+      },
+      "ReceiptResponse": {
+        "type": "object",
+        "required": [
+          "receipt"
+        ],
+        "properties": {
+          "receipt": {
+            "$ref": "#/components/schemas/NormalizedReceipt"
+          }
+        }
+      },
+      "ReceiptListResponse": {
+        "type": "object",
+        "required": [
+          "receipts",
+          "nextCursor",
+          "total"
+        ],
+        "properties": {
+          "receipts": {
+            "type": "array",
+            "items": {
+              "$ref": "#/components/schemas/NormalizedReceipt"
+            }
+          },
+          "nextCursor": {
+            "type": "string",
+            "nullable": true
+          },
+          "total": {
+            "type": "number"
           }
         }
       }

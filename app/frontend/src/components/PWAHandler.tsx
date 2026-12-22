@@ -1,6 +1,7 @@
 'use client'
 
 import { useEffect, useState } from 'react'
+import { logError } from "@/lib/logger";
 
 interface BeforeInstallPromptEvent extends Event {
   prompt: () => Promise<void>;
@@ -18,8 +19,6 @@ export function PWAHandler() {
       navigator.serviceWorker
         .register('/sw.js')
         .then((reg) => {
-          console.log('SW registered', reg)
-          
           reg.addEventListener('updatefound', () => {
             const newWorker = reg.installing;
             newWorker?.addEventListener('statechange', () => {
@@ -32,7 +31,7 @@ export function PWAHandler() {
             });
           });
         })
-        .catch((err) => console.error('SW registration failed', err))
+        .catch((err) => logError('SW registration failed', err))
     }
 
     // Check if already installed

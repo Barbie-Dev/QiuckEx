@@ -7,6 +7,7 @@ import { PaymentWizard } from "@/components/PaymentWizard/PaymentWizard";
 import { NetworkBadge } from "@/components/NetworkBadge";
 import { useApi } from "@/hooks/useApi";
 import { getQuickexApiBase } from "@/lib/api";
+import { useFeatureFlag } from "@/contexts/FeatureFlagContext";
 import {
   buildGeneratedLinksCsv,
   BulkCsvDraftRow,
@@ -146,6 +147,7 @@ type BulkLinkRequestItem = {
 
 export default function Generator() {
   const { t } = useTranslation();
+  const bulkInvoicingEnabled = useFeatureFlag("bulk_invoicing_v2");
   const apiBase = useMemo(() => getQuickexApiBase(), []);
   const { error, loading, callApi, data } = useApi<LinkMetadataSuccess>();
   const csvInputRef = useRef<HTMLInputElement | null>(null);
@@ -1695,9 +1697,9 @@ export default function Generator() {
             </div>
 
             <div className="space-y-4 p-8 rounded-3xl bg-card border border-border backdrop-blur-xl">
-              <label className="text-[10px] font-black uppercase tracking-widest text-muted">
+              <p className="text-[10px] font-black uppercase tracking-widest text-muted">
                 Canonical query (from API)
-              </label>
+              </p>
 
               <div className="bg-card border border-border p-4 rounded-xl font-mono text-muted text-xs break-all min-h-[3rem]">
                 {canonicalPreview ?? (
@@ -1762,7 +1764,8 @@ export default function Generator() {
         </div>
         </details>
 
-        <section className="mt-20 max-w-7xl space-y-8">
+        {bulkInvoicingEnabled && (
+          <section className="mt-20 max-w-7xl space-y-8">
           <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
             <div>
               <p className="text-xs font-black uppercase tracking-widest text-brand">
@@ -2283,6 +2286,13 @@ export default function Generator() {
                   {customers.map((customer) => (
                     <div key={customer.id} className="rounded-2xl border border-border-strong bg-surface px-4 py-4">
                       <div className="flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                        {/* eslint-disable-next-line jsx-a11y/label-has-associated-control --
+                            The checkbox is nested inside this label, which is a valid
+                            association; the rule can't statically see accessible text
+                            through the customer name/email/route paragraphs below, but
+                            the browser computes it correctly at runtime and screen
+                            readers announce all of it. An aria-label here would override
+                            (not add to) that text and silently drop the email/route info. */}
                         <label className="flex items-start gap-3">
                           <input
                             type="checkbox"
@@ -2427,7 +2437,8 @@ export default function Generator() {
               </div>
             </div>
           </div>
-        </section>
+          </section>
+        )}
       </main>
     </div>
   );

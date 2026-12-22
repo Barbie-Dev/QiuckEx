@@ -29,6 +29,36 @@ export interface ReceiptView {
   status: 'pending' | 'confirmed' | 'failed';
   createdAt: string;
 }
+/**
+ * ReceiptsService
+ *
+ * Orchestrates calls to Horizon, Soroban RPC, and the indexer/database,
+ * then hands raw data to ReceiptNormalizer to produce a stable receipt.
+ *
+ * Location: app/backend/src/receipts/receipts.service.ts
+ */
+
+import {
+  Injectable,
+  Logger,
+  NotFoundException,
+  BadRequestException,
+  Inject,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import {
+  ReceiptNormalizer,
+  HorizonOperation,
+  HorizonTransaction,
+  SorobanRpcResult,
+} from './normalizers/receipt.normalizer';
+import { NormalizedReceipt } from './schemas/receipt.schema';
+import { GetReceiptByTxDto, GetReceiptsByAddressDto } from './dto/receipt.dto';
+import {
+  RECEIPT_METADATA_REPOSITORY,
+  type IndexerMetadata,
+  type ReceiptMetadataRepository,
+} from './receipt-metadata.repository';
 
 @Injectable()
 export class ReceiptsService {
@@ -45,6 +75,29 @@ export class ReceiptsService {
     this.horizon = new Horizon.Server(
       this.config.get<string>('HORIZON_URL') ?? 'https://horizon.stellar.org',
     );
+  private readonly horizonUrl: string;
+  private readonly sorobanRpcUrl: string;
+  private readonly network: 'testnet' | 'mainnet';
+
+  constructor(
+    private readonly normalizer: ReceiptNormalizer,
+    private readonly config: ConfigService,
+    @Inject(RECEIPT_METADATA_REPOSITORY)
+    private readonly receiptMetadataRepository: ReceiptMetadataRepository,
+  ) {
+    const network = this.config.get<'testnet' | 'mainnet'>(
+      'STELLAR_NETWORK',
+      'testnet',
+    );
+    this.network = network;
+    this.horizonUrl =
+      network === 'mainnet'
+        ? 'https://horizon.stellar.org'
+        : 'https://horizon-testnet.stellar.org';
+    this.sorobanRpcUrl =
+      network === 'mainnet'
+        ? 'https://mainnet.stellar.validationcloud.io/v1/soroban/rpc'
+        : 'https://soroban-testnet.stellar.org';
   }
 
   /**
@@ -143,6 +196,71 @@ export class ReceiptsService {
         ledger_timestamp: ledgerTimestamp,
         status: confirmed ? 'confirmed' : 'failed',
         is_public: false,
+      const res = await fetch(this.sorobanRpcUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          jsonrpc: '2.0',
+          id: 1,
+          method: 'getTransaction',
+          params: { hash: txHash },
+        }),
+      });
+
+      if (!res.ok) return null;
+      const json = await res.json();
+      const rpcResult = json.result;
+
+      if (!rpcResult || rpcResult.status === 'NOT_FOUND') {
+        return { status: 'NOT_FOUND', txHash };
+      }
+
+      // Extract receipt reference from contract events (SC-W7-07)
+      let receiptReference: string | undefined;
+      if (rpcResult.events && Array.isArray(rpcResult.events)) {
+        // Look for receipt reference in escrow-related events
+        const receiptRefEvent = rpcResult.events.find((event: { topics?: string[]; value?: { receipt_reference?: string } }) => {
+          const topics = event.topics || [];
+          const topicStr = topics[0];
+          // Check for escrow events that contain receipt_reference
+          return (
+            topicStr === 'TOPIC_ESCROW' &&
+            (topics[1] === 'EscrowDeposited' ||
+             topics[1] === 'EscrowWithdrawn' ||
+             topics[1] === 'EscrowRefunded' ||
+             topics[1] === 'RefundFinalized' ||
+             topics[1] === 'EscrowFinalized')
+          );
+        });
+
+        if (receiptRefEvent && receiptRefEvent.value) {
+          // Extract receipt_reference from event payload
+          // The payload structure depends on Soroban event encoding
+          try {
+            const eventData = receiptRefEvent.value;
+            if (eventData.receipt_reference) {
+              receiptReference = eventData.receipt_reference;
+            }
+          } catch (decodeErr) {
+            this.logger.debug(`Failed to decode receipt reference from event: ${decodeErr}`);
+          }
+        }
+      }
+
+      return {
+        status: rpcResult.status,
+        txHash,
+        contractId: rpcResult.contractId,
+        functionName: rpcResult.functionName,
+        args: rpcResult.args,
+        returnValue: rpcResult.returnValue,
+        cpuInstructions: rpcResult.resultMetaXdr
+          ? undefined  // Would decode XDR here in production
+          : undefined,
+        errorCode: rpcResult.errorCode,
+        errorMessage: rpcResult.errorMessage,
+        resourceFee: rpcResult.feeCharged,
+        receiptReference,
       };
     } catch (err) {
       this.logger.warn(`Horizon hydration failed for ${identifier}: ${(err as Error).message}`);
@@ -194,5 +312,13 @@ export class ReceiptsService {
       status: record.status,
       createdAt: record.created_at,
     };
+   * Fetches from the QuickEx indexer/database via the receipt metadata
+   * repository. Falls back to defaults if the tx isn't yet indexed (e.g. new
+   * submission).
+   */
+  private async fetchIndexerMetadata(
+    txHash: string,
+  ): Promise<IndexerMetadata> {
+    return this.receiptMetadataRepository.getIndexerMetadata(txHash, this.network);
   }
 }

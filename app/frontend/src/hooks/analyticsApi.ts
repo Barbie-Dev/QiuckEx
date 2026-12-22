@@ -1,6 +1,7 @@
 import i18n from "i18next";
 import { getQuickexApiBase } from "@/lib/api";
 import { resolvePublicKey } from "@/lib/publicKey";
+import { logWarning } from "@/lib/logger";
 
 export type DateRange = "24h" | "7d" | "30d" | "all";
 
@@ -250,7 +251,7 @@ export async function fetchAnalytics(
     analyticsCache[cacheKey] = parsed;
     return parsed;
   } catch (error) {
-    console.warn("Falling back to empty analytics data:", error);
+    logWarning("Falling back to empty analytics data:", error);
     const empty = fallbackEmpty();
     analyticsCache[cacheKey] = empty;
     return empty;

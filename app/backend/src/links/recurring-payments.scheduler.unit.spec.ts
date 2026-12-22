@@ -1,78 +1,333 @@
-import { EventEmitter2 } from '@nestjs/event-emitter';
+import { Test, TestingModule } from '@nestjs/testing';
 import { RecurringPaymentsScheduler } from './recurring-payments.scheduler';
-import { RecurringStatus, ExecutionStatus, FrequencyType } from './dto/recurring-payment.dto';
+import { RecurringPaymentsService } from './recurring-payments.service';
+import { RecurringPaymentsRepository, DbRecurringPaymentLink, DbRecurringPaymentExecution } from './recurring-payments.repository';
+import { RecurringPaymentProcessor } from '../stellar/recurring-payment-processor';
+import { EventEmitter2 } from '@nestjs/event-emitter';
+import { JobQueueService } from '../job-queue/job-queue.service';
+import { UsernamesService } from '../usernames/usernames.service';
+import { SearchProfileResult } from '../supabase/supabase.service';
+import { FrequencyType, RecurringStatus, ExecutionStatus } from './dto/recurring-payment.dto';
 
 describe('RecurringPaymentsScheduler', () => {
-  const link = {
-    id: 'link-id',
-    username: null,
-    destination: `G${'A'.repeat(55)}`,
-    amount: 12.5,
-    asset: 'USDC',
-    asset_issuer: 'GISSUER',
+  let scheduler: RecurringPaymentsScheduler;
+  let schedulerService: jest.Mocked<RecurringPaymentsService>;
+  let repository: jest.Mocked<RecurringPaymentsRepository>;
+  let eventEmitter: jest.Mocked<EventEmitter2>;
+  let jobQueueService: jest.Mocked<JobQueueService>;
+  let usernamesService: jest.Mocked<UsernamesService>;
+
+  const mockLink: DbRecurringPaymentLink = {
+    id: 'link-1',
+    username: 'testuser',
+    destination: null,
+    amount: 100,
+    asset: 'XLM',
+    asset_issuer: null,
     frequency: FrequencyType.MONTHLY,
-    next_execution_date: new Date().toISOString(),
+    start_date: new Date().toISOString(),
+    end_date: null,
+    total_periods: 12,
     executed_count: 0,
+    next_execution_date: new Date().toISOString(),
     status: RecurringStatus.ACTIVE,
     memo: null,
     memo_type: null,
+    reference_id: null,
+    privacy_enabled: false,
+    preview_scope: null,
+    created_at: new Date().toISOString(),
+    updated_at: new Date().toISOString(),
   };
-  const execution = {
-    id: 'execution-id',
-    recurring_link_id: link.id,
+
+  const mockExecution: DbRecurringPaymentExecution = {
+    id: 'exec-1',
+    recurring_link_id: 'link-1',
     period_number: 1,
-    scheduled_at: link.next_execution_date,
-    amount: link.amount,
-    asset: link.asset,
+    scheduled_at: new Date().toISOString(),
+    executed_at: null,
+    amount: 100,
+    asset: 'XLM',
     status: ExecutionStatus.PENDING,
+    transaction_hash: null,
+    stellar_operation_id: null,
+    failure_reason: null,
     retry_count: 0,
     last_retry_at: null,
+    notification_sent: false,
+    notification_sent_at: null,
+    preview_scope: null,
+    created_at: new Date().toISOString(),
   };
 
-  let scheduler: RecurringPaymentsScheduler;
-  const recurringService = { getLinksDueForExecution: jest.fn() };
-  const repository = {
-    findExecutionByPeriod: jest.fn(),
-    createExecution: jest.fn(),
-    claimPendingExecution: jest.fn(),
-    resetProcessingExecution: jest.fn(),
-  };
-  const paymentProcessor = {};
-  const eventEmitter = { emit: jest.fn() } as unknown as EventEmitter2;
-  const jobQueue = { enqueue: jest.fn() };
+  beforeEach(async () => {
+    const mockSchedulerService = {
+      getLinksDueForExecution: jest.fn(),
+      getUpcomingLinksForNotification: jest.fn(),
+      pauseRecurringLink: jest.fn().mockResolvedValue({}),
+      markPaymentFailure: jest.fn().mockResolvedValue(undefined),
+      markPaymentSuccess: jest.fn().mockResolvedValue(undefined),
+    };
 
-  beforeEach(() => {
+    const mockRepository = {
+      createExecution: jest.fn().mockResolvedValue(mockExecution),
+      findExecutionByLinkAndPeriod: jest.fn(),
+      markNotificationSent: jest.fn().mockResolvedValue(undefined),
+    };
+
+    const mockPaymentProcessor = {};
+
+    const mockEventEmitter = {
+      emit: jest.fn(),
+    };
+
+    const mockJobQueueService = {
+      enqueue: jest.fn().mockResolvedValue('job-1'),
+    };
+
+    const mockUsernamesService: jest.Mocked<Pick<UsernamesService, 'getPublicProfile'>> = {
+      getPublicProfile: jest.fn(),
+    };
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        RecurringPaymentsScheduler,
+        { provide: RecurringPaymentsService, useValue: mockSchedulerService },
+        { provide: RecurringPaymentsRepository, useValue: mockRepository },
+        { provide: RecurringPaymentProcessor, useValue: mockPaymentProcessor },
+        { provide: EventEmitter2, useValue: mockEventEmitter },
+        { provide: JobQueueService, useValue: mockJobQueueService },
+        { provide: UsernamesService, useValue: mockUsernamesService },
+      ],
+    }).compile();
+
+    scheduler = module.get<RecurringPaymentsScheduler>(RecurringPaymentsScheduler);
+    schedulerService = module.get(RecurringPaymentsService);
+    repository = module.get(RecurringPaymentsRepository);
+    eventEmitter = module.get(EventEmitter2);
+    jobQueueService = module.get(JobQueueService);
+    usernamesService = module.get(UsernamesService);
+  });
+
+  afterEach(() => {
     jest.clearAllMocks();
-    scheduler = new RecurringPaymentsScheduler(
-      recurringService as never,
-      repository as never,
-      paymentProcessor as never,
-      eventEmitter,
-      jobQueue as never,
-    );
-    recurringService.getLinksDueForExecution.mockResolvedValue([link]);
-    repository.findExecutionByPeriod.mockResolvedValue(execution);
-    repository.claimPendingExecution.mockResolvedValue(true);
-    jobQueue.enqueue.mockResolvedValue('job-id');
   });
 
-  it('claims and enqueues the existing period execution once', async () => {
-    await scheduler.checkAndExecutePendingPayments();
+  describe('resolveUsernameToAddress (via executeSinglePayment)', () => {
+    it('should resolve a username to a Stellar address using the usernames service', async () => {
+      const mockProfile = {
+        id: 'user-1',
+        username: 'testuser',
+        public_key: 'GABC1234567890DEF',
+        created_at: new Date().toISOString(),
+        last_active_at: null,
+        is_public: true,
+      };
 
-    expect(repository.findExecutionByPeriod).toHaveBeenCalledWith(link.id, 1);
-    expect(repository.claimPendingExecution).toHaveBeenCalledWith(execution.id);
-    expect(jobQueue.enqueue).toHaveBeenCalledTimes(1);
-  });
+      usernamesService.getPublicProfile.mockResolvedValue(mockProfile as SearchProfileResult);
 
-  it('skips a period already claimed by another scheduler tick', async () => {
-    repository.findExecutionByPeriod.mockResolvedValue({
-      ...execution,
-      status: ExecutionStatus.PROCESSING,
+      schedulerService.getLinksDueForExecution.mockResolvedValue([mockLink]);
+      repository.createExecution.mockResolvedValue(mockExecution);
+      jobQueueService.enqueue.mockResolvedValue('job-123');
+
+      await scheduler.checkAndExecutePendingPayments();
+
+      expect(usernamesService.getPublicProfile).toHaveBeenCalledWith('testuser');
+      expect(jobQueueService.enqueue).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ recipientAddress: 'GABC1234567890DEF' }),
+      );
     });
 
-    await scheduler.checkAndExecutePendingPayments();
+    it('should pause the schedule and emit a notification for unresolvable usernames', async () => {
+      usernamesService.getPublicProfile.mockResolvedValue(null);
 
-    expect(repository.claimPendingExecution).not.toHaveBeenCalled();
-    expect(jobQueue.enqueue).not.toHaveBeenCalled();
+      schedulerService.getLinksDueForExecution.mockResolvedValue([mockLink]);
+      repository.createExecution.mockResolvedValue(mockExecution);
+
+      await scheduler.checkAndExecutePendingPayments();
+
+      expect(schedulerService.pauseRecurringLink).toHaveBeenCalledWith('link-1');
+      expect(eventEmitter.emit).toHaveBeenCalledWith(
+        'recurring.payment.failed',
+        expect.objectContaining({
+          executionId: 'exec-1',
+          linkId: 'link-1',
+          failureReason: expect.stringContaining('Username unresolvable or unclaimed: testuser'),
+          permanent: true,
+        }),
+      );
+      expect(jobQueueService.enqueue).not.toHaveBeenCalled();
+    });
+
+    it('should pause the schedule when username service throws an error', async () => {
+      usernamesService.getPublicProfile.mockRejectedValue(new Error('Database connection failed'));
+
+      schedulerService.getLinksDueForExecution.mockResolvedValue([mockLink]);
+      repository.createExecution.mockResolvedValue(mockExecution);
+
+      await scheduler.checkAndExecutePendingPayments();
+
+      expect(schedulerService.pauseRecurringLink).toHaveBeenCalledWith('link-1');
+      expect(eventEmitter.emit).toHaveBeenCalledWith(
+        'recurring.payment.failed',
+        expect.objectContaining({
+          permanent: true,
+        }),
+      );
+      expect(jobQueueService.enqueue).not.toHaveBeenCalled();
+    });
+
+    it('should use the destination address directly when set, bypassing username resolution', async () => {
+      const linkWithDestination: DbRecurringPaymentLink = {
+        ...mockLink,
+        username: null,
+        destination: 'GDEST1234567890ABC',
+      };
+
+      schedulerService.getLinksDueForExecution.mockResolvedValue([linkWithDestination]);
+      repository.createExecution.mockResolvedValue(mockExecution);
+      jobQueueService.enqueue.mockResolvedValue('job-456');
+
+      await scheduler.checkAndExecutePendingPayments();
+
+      expect(usernamesService.getPublicProfile).not.toHaveBeenCalled();
+      expect(jobQueueService.enqueue).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ recipientAddress: 'GDEST1234567890ABC' }),
+      );
+    });
+
+    it('should use destination over username when both are provided', async () => {
+      const linkWithBoth: DbRecurringPaymentLink = {
+        ...mockLink,
+        username: 'someuser',
+        destination: 'GDEST9999999999XYZ',
+      };
+
+      schedulerService.getLinksDueForExecution.mockResolvedValue([linkWithBoth]);
+      repository.createExecution.mockResolvedValue(mockExecution);
+      jobQueueService.enqueue.mockResolvedValue('job-789');
+
+      await scheduler.checkAndExecutePendingPayments();
+
+      expect(usernamesService.getPublicProfile).not.toHaveBeenCalled();
+      expect(jobQueueService.enqueue).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ recipientAddress: 'GDEST9999999999XYZ' }),
+      );
+    });
+
+    it('should notify the user when a username cannot be resolved', async () => {
+      usernamesService.getPublicProfile.mockResolvedValue(null);
+
+      schedulerService.getLinksDueForExecution.mockResolvedValue([mockLink]);
+      repository.createExecution.mockResolvedValue(mockExecution);
+
+      await scheduler.checkAndExecutePendingPayments();
+
+      expect(eventEmitter.emit).toHaveBeenCalledWith(
+        'recurring.payment.failed',
+        expect.objectContaining({
+          failureReason: expect.stringContaining('testuser'),
+        }),
+      );
+    });
+  });
+
+  describe('sendUpcomingPaymentNotifications', () => {
+    it('should query links due in ~24h and trigger exactly one notification', async () => {
+      const dueSoonLink: DbRecurringPaymentLink = {
+        ...mockLink,
+        id: 'link-due-soon',
+        next_execution_date: new Date(Date.now() + 23 * 60 * 60 * 1000).toISOString(),
+      };
+
+      (schedulerService.getUpcomingLinksForNotification as jest.Mock).mockResolvedValue([dueSoonLink]);
+      (repository.findExecutionByLinkAndPeriod as jest.Mock).mockResolvedValue(null);
+      (repository.createExecution as jest.Mock).mockResolvedValue({
+        ...mockExecution,
+        id: 'exec-due-soon',
+        recurring_link_id: 'link-due-soon',
+        notification_sent: false,
+      });
+
+      await scheduler.sendUpcomingPaymentNotifications();
+
+      expect(schedulerService.getUpcomingLinksForNotification).toHaveBeenCalledWith(24);
+      expect(repository.findExecutionByLinkAndPeriod).toHaveBeenCalledWith('link-due-soon', 1);
+      expect(repository.createExecution).toHaveBeenCalledWith(
+        expect.objectContaining({
+          recurringLinkId: 'link-due-soon',
+          periodNumber: 1,
+        }),
+      );
+      expect(eventEmitter.emit).toHaveBeenCalledTimes(1);
+      expect(eventEmitter.emit).toHaveBeenCalledWith(
+        'recurring.payment.due',
+        expect.objectContaining({
+          linkId: 'link-due-soon',
+          executionId: 'exec-due-soon',
+          username: dueSoonLink.username,
+          amount: dueSoonLink.amount,
+          asset: dueSoonLink.asset,
+        }),
+      );
+      expect(repository.markNotificationSent).toHaveBeenCalledWith('exec-due-soon');
+    });
+
+    it('should not send duplicate notifications on subsequent runs for the same execution', async () => {
+      const dueSoonLink: DbRecurringPaymentLink = {
+        ...mockLink,
+        id: 'link-due-soon',
+      };
+
+      const existingExecution: DbRecurringPaymentExecution = {
+        ...mockExecution,
+        id: 'exec-already-notified',
+        recurring_link_id: 'link-due-soon',
+        notification_sent: true,
+      };
+
+      (schedulerService.getUpcomingLinksForNotification as jest.Mock).mockResolvedValue([dueSoonLink]);
+      (repository.findExecutionByLinkAndPeriod as jest.Mock).mockResolvedValue(existingExecution);
+
+      await scheduler.sendUpcomingPaymentNotifications();
+
+      expect(repository.findExecutionByLinkAndPeriod).toHaveBeenCalledWith('link-due-soon', 1);
+      expect(eventEmitter.emit).not.toHaveBeenCalled();
+      expect(repository.markNotificationSent).not.toHaveBeenCalled();
+    });
+
+    it('should continue processing remaining links if an error occurs on an individual link', async () => {
+      const link1: DbRecurringPaymentLink = { ...mockLink, id: 'link-1' };
+      const link2: DbRecurringPaymentLink = { ...mockLink, id: 'link-2' };
+
+      (schedulerService.getUpcomingLinksForNotification as jest.Mock).mockResolvedValue([link1, link2]);
+
+      // Make link1 fail in findExecutionByLinkAndPeriod
+      (repository.findExecutionByLinkAndPeriod as jest.Mock)
+        .mockRejectedValueOnce(new Error('DB failure for link-1'))
+        .mockResolvedValueOnce(null);
+
+      (repository.createExecution as jest.Mock).mockResolvedValue({
+        ...mockExecution,
+        id: 'exec-2',
+        recurring_link_id: 'link-2',
+        notification_sent: false,
+      });
+
+      await scheduler.sendUpcomingPaymentNotifications();
+
+      expect(eventEmitter.emit).toHaveBeenCalledTimes(1);
+      expect(eventEmitter.emit).toHaveBeenCalledWith(
+        'recurring.payment.due',
+        expect.objectContaining({
+          linkId: 'link-2',
+          executionId: 'exec-2',
+        }),
+      );
+      expect(repository.markNotificationSent).toHaveBeenCalledWith('exec-2');
+    });
   });
 });

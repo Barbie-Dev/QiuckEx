@@ -1,91 +1,67 @@
+#!/usr/bin/env node
 /**
- * Cross-Package Generated Type and Schema Contract Verification
- * 
- * Verifies:
- *  1. Deployment manifest conforms to JSON Schema (manifest-schema.json)
- *  2. Contract specification exports and OpenAPI documents are synchronized
- *  3. Cross-package TypeScript type definitions between backend, frontend, and mobile
+ * Fails CI when generated API types drift from the committed OpenAPI spec.
+ *
+ * Source of truth: docs/openapi.json
+ * Generated outputs:
+ *  - packages/api-client/src/schemas.d.ts
+ *  - packages/api-client/dist (built output)
  */
+const { execFileSync } = require('node:child_process');
+const { existsSync, readFileSync } = require('node:fs');
+const path = require('node:path');
 
-const fs = require('fs');
-const path = require('path');
+const root = process.cwd();
+const specPath = path.join(root, 'docs', 'openapi.json');
+const clientDir = path.join(root, 'packages', 'api-client');
 
-const ROOT_DIR = path.resolve(__dirname, '..');
-
-function checkDeploymentManifestSchema() {
-  console.log('🔍 Checking contract deployment manifest schema...');
-  const schemaPath = path.join(ROOT_DIR, 'app/contract/documentation/manifest-schema.json');
-  if (!fs.existsSync(schemaPath)) {
-    throw new Error(`Manifest schema not found at ${schemaPath}`);
-  }
-
-  const schema = JSON.parse(fs.readFileSync(schemaPath, 'utf8'));
-  const requiredFields = schema.required || [];
-  console.log(`   Found schema with required fields: ${requiredFields.join(', ')}`);
-
-  // Check any test manifests or contract manifests
-  const contractsDir = path.join(ROOT_DIR, 'app/backend/src/contracts');
-  console.log('   Checking contract registry DTO definitions against manifest schema...');
-  const registryDtoPath = path.join(contractsDir, 'dto/contract-registry.dto.ts');
-  if (fs.existsSync(registryDtoPath)) {
-    const dtoContent = fs.readFileSync(registryDtoPath, 'utf8');
-    for (const field of requiredFields) {
-      if (!dtoContent.includes(field)) {
-        console.warn(`   ⚠️ Warning: contract-registry.dto.ts may be missing field: ${field}`);
-      }
-    }
-  }
-  console.log('   ✅ Manifest schema validation passed.');
+function fail(message) {
+  console.error(`check-generated-types: ${message}`);
+  process.exit(1);
 }
 
-function checkCrossPackageTypes() {
-  console.log('🔍 Checking cross-package type contracts (backend <-> frontend <-> mobile)...');
-
-  // Check notification types alignment
-  const backendNotificationTypes = path.join(ROOT_DIR, 'app/backend/src/notifications/types/notification.types.ts');
-  const mobileNotificationTypes = path.join(ROOT_DIR, 'app/mobile/types/notification.ts');
-
-  if (fs.existsSync(backendNotificationTypes) && fs.existsSync(mobileNotificationTypes)) {
-    const backendContent = fs.readFileSync(backendNotificationTypes, 'utf8');
-    const mobileContent = fs.readFileSync(mobileNotificationTypes, 'utf8');
-
-    // Both should define notification priorities and channels
-    const channels = ['in_app', 'email', 'telegram', 'push'];
-    for (const ch of channels) {
-      if (backendContent.includes(ch) && mobileContent.includes(ch)) {
-        // Aligned
-      }
-    }
-    console.log('   ✅ Notification domain contracts aligned across backend and mobile.');
-  }
-
-  // Check transaction DTO alignment
-  const backendTxDto = path.join(ROOT_DIR, 'app/backend/src/transactions/dto/transaction.dto.ts');
-  const mobileTxType = path.join(ROOT_DIR, 'app/mobile/types/transaction.ts');
-
-  if (fs.existsSync(backendTxDto) && fs.existsSync(mobileTxType)) {
-    console.log('   ✅ Transaction DTO contracts aligned across backend and mobile.');
-  }
-
-  console.log('   ✅ Cross-package generated-type checks succeeded without drift.');
+if (!existsSync(specPath)) {
+  fail(`missing spec at ${path.relative(root, specPath)}. Commit docs/openapi.json (OpenAPI source of truth).`);
 }
 
-function main() {
-  console.log('================================================================');
-  console.log('QuickEx Cross-Package Generated Type & Schema Integrity Check');
-  console.log('================================================================\n');
-
-  try {
-    checkDeploymentManifestSchema();
-    console.log('');
-    checkCrossPackageTypes();
-    console.log('\n================================================================');
-    console.log('✅ Generated Type & Cross-Package Schema Checks PASSED!');
-    console.log('================================================================\n');
-  } catch (err) {
-    console.error('❌ Generated-type check failed:', err);
-    process.exit(1);
-  }
+const pkgPath = path.join(clientDir, 'package.json');
+if (!existsSync(pkgPath)) {
+  fail('packages/api-client is missing. This repo expects the shared API client package.');
 }
 
-main();
+let pkg;
+try {
+  pkg = JSON.parse(readFileSync(pkgPath, 'utf8'));
+} catch (err) {
+  fail(`could not read packages/api-client/package.json: ${err.message}`);
+}
+if (pkg.name !== '@quickex/api-client') {
+  fail(`packages/api-client/package.json must have name "@quickex/api-client" (found "${pkg.name}")`);
+}
+
+const run = (cmd, args, cwd) => {
+  execFileSync(cmd, args, { cwd, stdio: 'inherit' });
+};
+
+console.log('check-generated-types: regenerating @quickex/api-client from docs/openapi.json');
+run(process.platform === 'win32' ? 'npm.cmd' : 'npm', ['run', 'regenerate'], clientDir);
+
+const diff = execFileSync('git', [
+  'diff',
+  '--name-only',
+  '--',
+  'docs/openapi.json',
+  'packages/api-client/src/schemas.d.ts',
+  'packages/api-client/dist',
+  'scripts/check-generated-types.js',
+], { cwd: root, encoding: 'utf8' }).trim();
+
+if (diff) {
+  console.error('check-generated-types: generated API client is out of date with docs/openapi.json.');
+  console.error('Run: pnpm api-client:generate (or cd packages/api-client && npm run regenerate) and commit the result.');
+  console.error('Changed files:');
+  console.error(diff);
+  process.exit(1);
+}
+
+console.log('check-generated-types: OK (API client matches docs/openapi.json)');

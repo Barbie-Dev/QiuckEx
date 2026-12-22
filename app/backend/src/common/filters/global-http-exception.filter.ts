@@ -10,10 +10,9 @@ import { ThrottlerException } from "@nestjs/throttler";
 import { Request, Response } from "express";
 import { AppConfigService } from "../../config";
 import { MetricsService } from "../../metrics/metrics.service";
-import { getCorrelationId } from "../context/correlation-id.context";
+import { ErrorCatalog } from "../errors";
 
 interface ErrorResponseBody {
-  success: false;
   error: {
     code: string;
     message: string | string[];
@@ -22,7 +21,6 @@ interface ErrorResponseBody {
     /** Stable alias for traceId — used by clients to trace requests */
     request_id?: string;
     correlationId?: string;
-    fields?: unknown;
     details?: unknown;
   };
 }
@@ -40,6 +38,12 @@ type BusinessExceptionPayload = {
   message?: string | string[];
   code?: string;
   field?: string;
+  /**
+   * Structured diagnostics. Carried through to `error.details` so callers of
+   * e.g. the indexer lag guard receive the ledger numbers that explain *why*
+   * the request was rejected, rather than only a generic code.
+   */
+  details?: unknown;
 };
 
 type HttpExceptionResponse =
@@ -77,8 +81,8 @@ export class GlobalHttpExceptionFilter implements ExceptionFilter {
     }
 
     let status: number = HttpStatus.INTERNAL_SERVER_ERROR;
-    let code = DEFAULT_CODE;
-    let message: string | string[] = DEFAULT_MESSAGE;
+    let code: string = "INTERNAL_SERVER_ERROR";
+    let message: string | string[] = "An unexpected error occurred";
     let details: unknown = undefined;
 
     if (exception instanceof ThrottlerException) {
@@ -98,7 +102,7 @@ export class GlobalHttpExceptionFilter implements ExceptionFilter {
       const reqRecord = request as Record<string, unknown>;
       const rateLimitContext =
         (reqRecord["rateLimitContext"] as
-          | { group?: string; keyType?: string }
+          | { group?: string; tier?: string; keyType?: string }
           | undefined) ?? {};
 
       const route = this.resolveRoute(request);
@@ -106,7 +110,7 @@ export class GlobalHttpExceptionFilter implements ExceptionFilter {
       this.metricsService?.recordRateLimitedRequest(
         request.method,
         route,
-        rateLimitContext.group ?? "public",
+        rateLimitContext.tier ?? rateLimitContext.group ?? "public",
         rateLimitContext.keyType ?? "ip",
       );
     } else if (exception instanceof HttpException) {
@@ -115,20 +119,19 @@ export class GlobalHttpExceptionFilter implements ExceptionFilter {
 
       if (typeof res === "string") {
         message = res;
+        const explicitCode = (exception as HttpException & { horizonCode?: string }).horizonCode;
+        code = explicitCode || this.getCodeForStatus(status);
       } else if (typeof res === "object" && res !== null) {
         // ✅ VALIDATION ERRORS
         if ("fields" in res) {
           const validation = res as ValidationExceptionPayload;
 
           return response.status(status).json({
-            success: false,
             error: {
               code: "VALIDATION_ERROR",
               message: validation.message ?? "Validation failed",
-              fields: validation.fields ?? [],
-              traceId: correlationId ?? "unknown",
-              request_id: correlationId ?? "unknown",
-              correlationId: correlationId ?? "unknown",
+              ...(correlationId ? { request_id: correlationId, correlationId } : {}),
+              details: { fields: validation.fields ?? [] }
             },
           });
         }
@@ -136,15 +139,29 @@ export class GlobalHttpExceptionFilter implements ExceptionFilter {
         // ✅ BUSINESS ERRORS
         const business = res as BusinessExceptionPayload;
 
-        code = business.code ?? exception.name;
+        const explicitCode = (exception as HttpException & { horizonCode?: string }).horizonCode;
+        code = explicitCode || business.code || this.getCodeForStatus(status);
         message = business.message ?? exception.message;
 
         if (business.field) {
           details = { field: business.field };
         }
+
+        if (business.details !== undefined) {
+          const base =
+            typeof details === "object" && details !== null
+              ? (details as Record<string, unknown>)
+              : {};
+          const extra =
+            typeof business.details === "object" && business.details !== null
+              ? (business.details as Record<string, unknown>)
+              : { detail: business.details };
+          details = { ...base, ...extra };
+        }
       }
     } else if (exception instanceof Error) {
       message = isProduction ? "Internal server error" : exception.message;
+      code = "INTERNAL_SERVER_ERROR";
 
       // Log the full stack for server errors
       this.logger.error(
@@ -154,18 +171,20 @@ export class GlobalHttpExceptionFilter implements ExceptionFilter {
     }
 
     const body: ErrorResponseBody = {
-      success: false,
       error: {
         code,
         message,
-        traceId: correlationId ?? "unknown",
-        request_id: correlationId ?? "unknown",
-        correlationId: correlationId ?? "unknown",
-        ...(details && !isProduction ? { details } : {}),
+        ...(correlationId ? { request_id: correlationId, correlationId } : {}),
+        ...(details ? { details } : {}),
       },
     };
 
     response.status(status).json(body);
+  }
+
+  private getCodeForStatus(status: number): string {
+    const entry = Object.values(ErrorCatalog).find(e => e.status === status);
+    return entry ? entry.code : "INTERNAL_SERVER_ERROR";
   }
 
   private getRetryAfterSeconds(response: Response): number {

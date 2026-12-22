@@ -1,3 +1,4 @@
+import { logError } from "@/lib/logger";
 /**
  * Resilient Cache Invalidation Service for QuickEx Frontend.
  *
@@ -128,7 +129,7 @@ class ResilientCacheInvalidator {
       try {
         listener(event);
       } catch (err) {
-        console.error("Error in cache invalidation listener:", err);
+        logError("Error in cache invalidation listener:", err);
       }
     }
   }
