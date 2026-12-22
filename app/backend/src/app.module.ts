@@ -32,6 +32,7 @@ import { BulkOperationsModule } from "./bulk-operations/bulk-operations.module";
 import { CorrelationIdMiddleware } from "./common/middleware/correlation-id.middleware";
 import { OrganizationContextMiddleware } from "./common/middleware/organization-context.middleware";
 import { ShadowTrafficMiddleware } from "./environment-parity/shadow-traffic.middleware";
+import { JsonPayloadGuardMiddleware } from "./common/middleware/json-payload-guard.middleware";
 import { NotificationsModule } from "./notifications/notifications.module";
 import { IngestionModule } from "./ingestion/ingestion.module";
 import { ApiKeysModule } from "./api-keys/api-keys.module";
@@ -57,20 +58,19 @@ import { OperationsModule } from "./operations/operations.module";
 import { RcValidationModule } from "./rc-validation/rc-validation.module";
 import { AbuseSignalsModule } from "./abuse-signals/abuse-signal.module";
 import { AbuseSignalMiddleware } from "./abuse-signals/abuse-signal.middleware";
+import { CrashReportingModule } from "./crash-reporting/crash-reporting.module";
 import { PreviewScopeModule } from "./preview-scope/preview-scope.module";
 import { PreviewScopeMiddleware } from "./preview-scope/preview-scope.middleware";
 import { BranchPreviewModule } from "./branch-preview/branch-preview.module";
 import { RuntimeConfigModule } from "./runtime-config/runtime-config.module";
 import { TransactionTimelineModule } from "./transaction-timeline/transaction-timeline.module";
 import { DashboardFeedModule } from "./dashboard-feed/dashboard-feed.module";
-import { ContactsModule } from "./contacts/contacts.module";
+import { OutboxModule } from "./events/outbox/outbox.module";
+import { DeploymentSyncModule } from "./deployment-sync/deployment-sync.module";
+import { ManifestsModule } from "./manifests/manifests.module";
 import { TeamsModule } from "./teams/teams.module";
 import { ReceiptsModule } from "./receipts/receipts.module";
-import { SessionModule } from "./session/session.module";
-import { ObservabilityModule } from "./observability/observability.module";
-import { TestnetFixturesModule } from "./testnet-fixtures/testnet-fixtures.module";
-import { TracingMiddleware } from "./observability/tracing/tracing.middleware";
-import { ApiCompatibilityModule } from "./api-compatibility/api-compatibility.module";
+import { resolveOptionalModules } from "./config/optional-modules";
 
 type AppImport =
 | Type<unknown>
@@ -109,8 +109,6 @@ PaymentsModule,
 IngestionModule,
 ApiKeysModule,
 MarketplaceModule,
-ReceiptsModule,
-ContactsModule,
 TeamsModule,
 FiatRampsModule,
 RefundsModule,
@@ -132,33 +130,29 @@ OperationsModule,
     PreviewScopeModule,
     TransactionTimelineModule,
     DashboardFeedModule,
-    SessionModule,
-ObservabilityModule,
-    TestnetFixturesModule,
-    ApiCompatibilityModule,
+    OutboxModule,
+    DeploymentSyncModule,
+    ManifestsModule,
+    CrashReportingModule,
+    ReceiptsModule,
     ];
 
-    try {
-  const supabaseUrl = process.env.SUPABASE_URL ?? "";
-  const isLocalSupabase =
-    supabaseUrl.includes("localhost") ||
-    supabaseUrl.includes("127.0.0.1");
-
-  if (!isLocalSupabase) {
-    baseImports.push(ReconciliationModule as AppImport);
-    baseImports.push(NotificationsModule as AppImport);
-    baseImports.push(DeveloperModule as AppImport);
-  } else {
-    Logger.log(
-      "Skipping Reconciliation & Notifications modules in dev (local Supabase)",
-      "AppModule",
-    );
-  }
-} catch (e) {
-  baseImports.push(ReconciliationModule as AppImport);
-  baseImports.push(NotificationsModule as AppImport);
-  baseImports.push(DeveloperModule as AppImport);
-}
+    // #1061: optional modules are selected only by the explicit
+    // ENABLE_*_MODULE flags (config/optional-modules.ts) — no SUPABASE_URL
+    // sniffing, and no catch-all: an invalid or unsupported flag value throws
+    // and stops startup instead of silently changing which modules load.
+    const optionalModules = resolveOptionalModules(process.env);
+    if (optionalModules.reconciliation) {
+      baseImports.push(ReconciliationModule as AppImport);
+    }
+    if (optionalModules.notifications) {
+      baseImports.push(NotificationsModule as AppImport);
+    }
+    if (optionalModules.developer) {
+      baseImports.push(DeveloperModule as AppImport);
+    } else {
+      console.log("DeveloperModule disabled via ENABLE_DEVELOPER_MODULE=false");
+    }
 
 return baseImports;
 
@@ -184,6 +178,11 @@ configure(consumer: MiddlewareConsumer) {
   // guard, interceptor, and filter can attach it to logs and error responses.
   consumer
     .apply(CorrelationIdMiddleware)
+    .forRoutes("*");
+
+  // Reject over-deep or prototype-polluting JSON bodies before any controller.
+  consumer
+    .apply(JsonPayloadGuardMiddleware)
     .forRoutes("*");
 
   consumer

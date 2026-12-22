@@ -14,9 +14,31 @@ interface WalletAdapter {
   signMessage?(message: string): Promise<string>;
 }
 
-function getGlobal(key: string): any {
+/** Injected Freighter API surface used by this adapter. */
+interface FreighterApi {
+  requestAccess(): Promise<{ address?: string } | undefined>;
+  getPublicKey(): Promise<string | undefined>;
+  signTransaction(xdr: string): Promise<string | { signedTxXdr?: string } | undefined>;
+  signMessage(message: string): Promise<string | { signedMessage?: string; signature?: string } | undefined>;
+}
+
+/** Injected Lobstr API surface used by this adapter. */
+interface LobstrApi {
+  connect(): Promise<string>;
+  signTransaction(xdr: string): Promise<string>;
+  signMessage(message: string): Promise<string>;
+}
+
+/** Injected xBull SDK surface used by this adapter. */
+interface XBullApi {
+  connect(): Promise<string | string[] | { publicKey?: string } | undefined>;
+  sign(options: { xdr: string }): Promise<string>;
+  signMessage(message: string): Promise<string>;
+}
+
+function getGlobal<T>(key: string): T | undefined {
   if (typeof window === "undefined") return undefined;
-  return (window as unknown as Record<string, unknown>)[key];
+  return (window as unknown as Record<string, T | undefined>)[key];
 }
 
 function isUserDenied(error: unknown): boolean {
@@ -32,25 +54,29 @@ function isUserDenied(error: unknown): boolean {
 function getAdapter(walletId: WalletId): WalletAdapter {
   switch (walletId) {
     case "freighter": {
-      const api = getGlobal("freighterApi") ?? getGlobal("freighter");
+      const api = getGlobal<FreighterApi>("freighterApi") ?? getGlobal<FreighterApi>("freighter");
       if (!api) throw new Error("Freighter is not installed.");
       return {
         connect: async () => {
-          const result = await api.requestAccess?.();
-          return result?.address ?? (await api.getPublicKey?.());
+          const result = await api.requestAccess();
+          return result?.address ?? (await api.getPublicKey()) ?? "";
         },
         signTransaction: async (xdr: string) => {
           const result = await api.signTransaction(xdr);
-          return typeof result === "string" ? result : result?.signedTxXdr;
+          const signed = typeof result === "string" ? result : result?.signedTxXdr;
+          if (!signed) throw new Error("Freighter did not return a signed transaction.");
+          return signed;
         },
         signMessage: async (message: string) => {
           const result = await api.signMessage(message);
-          return typeof result === "string" ? result : result?.signedMessage ?? result?.signature;
+          const signed = typeof result === "string" ? result : result?.signedMessage ?? result?.signature;
+          if (!signed) throw new Error("Freighter did not return a signed message.");
+          return signed;
         },
       };
     }
     case "lobstr": {
-      const api = getGlobal("lobstrApi") ?? getGlobal("lobstr");
+      const api = getGlobal<LobstrApi>("lobstrApi") ?? getGlobal<LobstrApi>("lobstr");
       if (!api) throw new Error("Lobstr is not installed.");
       return {
         connect: async () => api.connect(),
@@ -59,12 +85,14 @@ function getAdapter(walletId: WalletId): WalletAdapter {
       };
     }
     case "xbull": {
-      const api = getGlobal("xBullSDK") ?? getGlobal("xBull");
+      const api = getGlobal<XBullApi>("xBullSDK") ?? getGlobal<XBullApi>("xBull");
       if (!api) throw new Error("xBull is not installed.");
       return {
         connect: async () => {
           const result = await api.connect();
-          return Array.isArray(result) ? result[0] : result?.publicKey ?? result;
+          if (Array.isArray(result)) return result[0] ?? "";
+          if (typeof result === "string") return result;
+          return result?.publicKey ?? "";
         },
         signTransaction: async (xdr: string) => api.sign({ xdr }),
         signMessage: async (message: string) => api.signMessage(message),

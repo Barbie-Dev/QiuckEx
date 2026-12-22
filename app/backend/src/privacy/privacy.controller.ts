@@ -1,24 +1,49 @@
-import { Body, Controller, Get, Headers, HttpCode, HttpStatus, Param, Post, Req, UseGuards } from "@nestjs/common";
-import { ApiHeader, ApiOperation, ApiParam, ApiResponse, ApiTags } from "@nestjs/swagger";
-import { Request } from "express";
-import { ApiKeyGuard } from "../auth/guards/api-key.guard";
-import { RequireScopes } from "../auth/decorators/require-scopes.decorator";
-import { RateLimitGroupTag } from "../auth/decorators/rate-limit-group.decorator";
+import { Body, Controller, Header, Post, UseGuards } from "@nestjs/common";
+import {
+  ApiBearerAuth,
+  ApiHeader,
+  ApiOperation,
+  ApiTags,
+} from "@nestjs/swagger";
+import { IsNotEmpty, IsObject, IsString } from "class-validator";
 import { PrivacyService, StealthEnvelope } from "./privacy.service";
-import { DeletionRequestService, DeletionSubjectKind } from "./deletion-requests/deletion-request.service";
+import {
+  ExcludePrivacyTelemetry,
+  PRIVACY_DEBUG_WARNING,
+  PrivacyDebugGuard,
+} from "./privacy-debug.guard";
+import { RateLimitTier } from "../auth/decorators/rate-limit-group.decorator";
+import { RequireApiKey } from "../auth/decorators/require-api-key.decorator";
+import { RequireScopes } from "../auth/decorators/require-scopes.decorator";
+import { ApiKeyGuard } from "../auth/guards/api-key.guard";
 
-class EncryptRecipientDto {
+export class EncryptRecipientDto {
+  @IsString()
+  @IsNotEmpty()
   recipientAddress!: string;
+
+  @IsString()
+  @IsNotEmpty()
   recipientViewPublicKeyPem!: string;
 }
 
-class DeriveSecretDto {
+export class DeriveSecretDto {
+  @IsString()
+  @IsNotEmpty()
   privateKeyPem!: string;
+
+  @IsString()
+  @IsNotEmpty()
   publicKeyPem!: string;
 }
 
-class DecryptEnvelopeDto {
+export class DecryptEnvelopeDto {
+  @IsObject()
+  @IsNotEmpty()
   envelope!: StealthEnvelope;
+
+  @IsString()
+  @IsNotEmpty()
   recipientViewPrivateKeyPem!: string;
 }
 
@@ -50,8 +75,11 @@ export class PrivacyController {
   ) {}
 
   @Post("encrypt-recipient")
+  @RateLimitTier("mutation")
   @ApiOperation({
     summary: "Encrypt recipient metadata using recipient view public key",
+    description:
+      "Production-safe non-custodial stealth encryption. Accepts only the recipient's public view key (SPKI PEM); private keys never leave the client.",
   })
   encryptRecipient(@Body() body: EncryptRecipientDto) {
     return this.privacyService.encryptRecipientForViewKey(
@@ -61,8 +89,25 @@ export class PrivacyController {
   }
 
   @Post("derive-shared-secret")
+  @RateLimitTier("mutation")
+  @UseGuards(PrivacyDebugGuard, ApiKeyGuard)
+  @RequireApiKey()
+  @RequireScopes("admin")
+  @ExcludePrivacyTelemetry()
+  @ApiBearerAuth()
+  @ApiHeader({
+    name: "X-API-Key",
+    description: "Admin-scoped API key (local/dev debug only)",
+    required: true,
+  })
+  @Header("X-Privacy-Debug-Warning", PRIVACY_DEBUG_WARNING)
+  @Header("Cache-Control", "no-store")
   @ApiOperation({
-    summary: "Derive X25519 shared secret for non-custodial stealth flows",
+    summary:
+      "Derive X25519 shared secret (local/dev-only admin debug endpoint; disabled in production)",
+    deprecated: true,
+    description:
+      "WARNING: Local/dev-only integration testing helper. Disabled in production and gated behind PRIVACY_DEBUG_ENDPOINTS_ENABLED=true plus an admin-scoped API key. Production stealth-address flows must perform ECDH derivation client-side.",
   })
   deriveSharedSecret(@Body() body: DeriveSecretDto) {
     return {
@@ -70,12 +115,30 @@ export class PrivacyController {
         body.privateKeyPem,
         body.publicKeyPem,
       ),
+      warning: PRIVACY_DEBUG_WARNING,
     };
   }
 
   @Post("decrypt-recipient")
+  @RateLimitTier("mutation")
+  @UseGuards(PrivacyDebugGuard, ApiKeyGuard)
+  @RequireApiKey()
+  @RequireScopes("admin")
+  @ExcludePrivacyTelemetry()
+  @ApiBearerAuth()
+  @ApiHeader({
+    name: "X-API-Key",
+    description: "Admin-scoped API key (local/dev debug only)",
+    required: true,
+  })
+  @Header("X-Privacy-Debug-Warning", PRIVACY_DEBUG_WARNING)
+  @Header("Cache-Control", "no-store")
   @ApiOperation({
-    summary: "Decrypt recipient metadata envelope (for local integration testing)",
+    summary:
+      "Decrypt recipient metadata envelope (local/dev-only admin debug endpoint; disabled in production)",
+    deprecated: true,
+    description:
+      "WARNING: Local/dev-only integration testing helper. Disabled in production and gated behind PRIVACY_DEBUG_ENDPOINTS_ENABLED=true plus an admin-scoped API key. Production stealth-address flows must decrypt envelopes client-side.",
   })
   decryptRecipient(@Body() body: DecryptEnvelopeDto) {
     return {
@@ -83,6 +146,7 @@ export class PrivacyController {
         body.envelope,
         body.recipientViewPrivateKeyPem,
       ),
+      warning: PRIVACY_DEBUG_WARNING,
     };
   }
 

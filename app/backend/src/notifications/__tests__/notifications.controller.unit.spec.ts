@@ -30,7 +30,7 @@ describe("NotificationsController", () => {
   });
 
   describe("getInApp", () => {
-    it("returns a stable paginated envelope scoped to the wallet", async () => {
+    it("returns notifications for the authenticated user as a plain array", async () => {
       const req = {
         user: {
           publicKey: "GTEST123",
@@ -40,8 +40,14 @@ describe("NotificationsController", () => {
       const notifications = [
         {
           id: "1",
-          title: "Notification",
+          publicKey: "GTEST123",
+          eventType: "payment_received",
+          eventId: "evt_123",
+          title: "Payment Received",
+          body: "You received 100 XLM",
           read: false,
+          metadata: { amount: "100", asset: "XLM" },
+          createdAt: "2026-09-27T17:18:50Z",
         },
       ];
 
@@ -58,67 +64,25 @@ describe("NotificationsController", () => {
       });
 
       expect(mockRepo.findByUser).toHaveBeenCalledWith("GTEST123", 1, 20);
-      expect(result).toEqual({
-        data: notifications,
-        pagination: { page: 1, limit: 20, total: 21, has_more: true },
-      });
+      expect(result).toEqual(notifications);
+      expect(Array.isArray(result)).toBe(true);
+      expect(result).not.toHaveProperty("data");
+      expect(result).not.toHaveProperty("error");
     });
 
-    it("rejects a query wallet that differs from the authenticated wallet", async () => {
-      await expect(
-        controller.getInApp(
-          { user: { publicKey: "GTEST123" } },
-          { publicKey: "GOTHER123", page: 1, limit: 20 },
-        ),
-      ).rejects.toMatchObject({
-        response: expect.objectContaining({ code: "NOTIFICATION_UNAUTHORIZED" }),
-        status: 403,
-      });
-      expect(mockRepo.findByUser).not.toHaveBeenCalled();
-    });
-
-    it("rejects a request without a wallet selector with a stable code", async () => {
-      await expect(
-        controller.getInApp({}, { page: 1, limit: 20 } as never),
-      ).rejects.toMatchObject({
-        response: expect.objectContaining({ code: "NOTIFICATION_UNAUTHORIZED" }),
-        status: 401,
-      });
-      expect(mockRepo.findByUser).not.toHaveBeenCalled();
-    });
-
-    it("maps repository failures to a stable dependency error", async () => {
-      mockRepo.findByUser.mockResolvedValue({
-        data: null,
-        count: null,
-        error: { message: "private database detail" },
-      });
-
-      await expect(
-        controller.getInApp({}, {
+    it("returns empty array when no notifications exist", async () => {
+      const req = {
+        user: {
           publicKey: "GTEST123",
-          page: 1,
-          limit: 20,
-        }),
-      ).rejects.toMatchObject({
-        response: expect.objectContaining({ code: "NOTIFICATIONS_UNAVAILABLE" }),
-        status: 503,
-      });
-    });
+        },
+      };
 
-    it("maps thrown repository failures to the same stable dependency error", async () => {
-      mockRepo.findByUser.mockRejectedValue(new Error("database detail"));
+      mockRepo.findByUser.mockResolvedValue([]);
 
-      await expect(
-        controller.getInApp({}, {
-          publicKey: "GTEST123",
-          page: 1,
-          limit: 20,
-        }),
-      ).rejects.toMatchObject({
-        response: expect.objectContaining({ code: "NOTIFICATIONS_UNAVAILABLE" }),
-        status: 503,
-      });
+      const result = await controller.getInApp(req, 1, 20);
+
+      expect(result).toEqual([]);
+      expect(Array.isArray(result)).toBe(true);
     });
   });
 

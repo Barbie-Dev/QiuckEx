@@ -21,7 +21,9 @@
     "test:workflow-permissions": "node --test scripts/check-workflow-permissions.test.js",
     "secret-scan": "bash scripts/secret-scan.sh",
     "secret-scan:verify": "bash scripts/secret-scan.sh --verify",
-    "secret-scan:full": "bash scripts/secret-scan.sh --full"
+    "secret-scan:full": "bash scripts/secret-scan.sh --full",
+    "chaos:resilience": "node scripts/chaos/run-chaos.mjs",
+    "api-client:generate": "pnpm --filter @quickex/api-client regenerate"
   },
   "devDependencies": {
     "turbo": "^2.11.7",

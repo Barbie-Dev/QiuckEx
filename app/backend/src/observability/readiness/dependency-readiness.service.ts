@@ -229,12 +229,13 @@ export class DependencyReadinessService {
             };
           }
 
-          const lagging = status.isLagging;
+          // Use the committed alert level so the probe does not flap with lag.
+          const alerting = status.alertLevel !== "ok";
           return {
-            status: lagging ? "degraded" : "healthy",
+            status: alerting ? "degraded" : "healthy",
             latencyMs: null,
-            detail: lagging
-              ? `lag ${status.lagLedgers} exceeds threshold ${status.thresholdLedgers}`
+            detail: alerting
+              ? `${status.alertLevel}: lag ${status.lagLedgers} ledgers (warn ${status.warnLedgers}, critical ${status.criticalLedgers})`
               : null,
           };
         },

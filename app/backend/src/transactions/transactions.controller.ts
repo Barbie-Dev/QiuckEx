@@ -10,6 +10,7 @@ import {
   Req,
   Res,
   UseGuards,
+  UseInterceptors,
   UsePipes,
   ValidationPipe,
 } from "@nestjs/common";
@@ -23,13 +24,22 @@ import {
 import { HorizonService } from "./horizon.service";
 
 import { ApiKeyGuard } from "../auth/guards/api-key.guard";
+import { RateLimitTier } from "../auth/decorators/rate-limit-group.decorator";
 import { TESTNET_CONTRACT_WRITES_FLAG } from "../feature-flags/contract-write-kill-switch.constants";
+import { EmergencyClassification } from "../feature-flags/emergency-entrypoint-registry";
 import { NetworkSafetyGuard } from "../feature-flags/network-safety.guard";
 import { RequiresFlag } from "../feature-flags/requires-flag.decorator";
-import { ComposeTransactionDto, SimulateOperationDto, SubmitSignedTransactionDto } from "./dto/compose-transaction.dto";
+import {
+  ComposeTransactionDto,
+  SimulateOperationDto,
+  SubmitSignedTransactionDto,
+} from "./dto/compose-transaction.dto";
 import { TransactionsService } from "./transaction.service";
 import { ContractMethodAllowlistGuard } from "../contracts/contract-method-allowlist.guard";
-import { SentryTracingService } from "../sentry/sentry-tracing.service";
+import {
+  IdempotencyInterceptor,
+  IDEMPOTENCY_KEY_HEADER,
+} from "../common/idempotency/idempotency.interceptor";
 
 function correlationIdOf(req: Request): string | undefined {
   return (req as unknown as Record<string, unknown>)["correlationId"] as
@@ -43,7 +53,14 @@ function correlationIdOf(req: Request): string | undefined {
   description: "Optional API key for higher rate limits",
   required: false,
 })
+@ApiHeader({
+  name: IDEMPOTENCY_KEY_HEADER,
+  description:
+    "Optional. Supply a unique key to make this mutation idempotent: retries with the same key and body return the original response; reuse with a different body is rejected.",
+  required: false,
+})
 @UseGuards(ApiKeyGuard)
+@UseInterceptors(IdempotencyInterceptor)
 @Controller("transactions")
 export class TransactionsController {
   private readonly logger = new Logger(TransactionsController.name);
@@ -102,6 +119,7 @@ export class TransactionsController {
   }
 
   @Get()
+  @RateLimitTier("public-read")
   @ApiOperation({
     summary: "Fetch recent Stellar transactions (payments)",
     description:
@@ -140,9 +158,14 @@ export class TransactionsController {
     return this.horizonService.getPayments(accountId, asset, limit, cursor);
   }
   @Post("compose")
+  @RateLimitTier("mutation")
   @HttpCode(HttpStatus.OK)
   @UseGuards(NetworkSafetyGuard, ContractMethodAllowlistGuard)
   @RequiresFlag(TESTNET_CONTRACT_WRITES_FLAG)
+  @EmergencyClassification(
+    "blocked",
+    "Composes a Soroban contract write transaction; must be halted during an incident to prevent on-chain mutations.",
+  )
   @UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
   async compose(@Body() dto: ComposeTransactionDto, @Req() req: Request) {
     const result = await this.tracing.traceCompose(
@@ -153,41 +176,57 @@ export class TransactionsController {
   }
 
   @Post("build")
+  @RateLimitTier("mutation")
   @HttpCode(HttpStatus.OK)
   @UseGuards(NetworkSafetyGuard, ContractMethodAllowlistGuard)
   @RequiresFlag(TESTNET_CONTRACT_WRITES_FLAG)
+  @EmergencyClassification(
+    "blocked",
+    "Builds unsigned Soroban XDR — same write pipeline as compose; blocked during emergency.",
+  )
   @UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
   @ApiOperation({
-    summary: "Build unsigned Soroban transaction XDR with canonical memo/params",
+    summary:
+      "Build unsigned Soroban transaction XDR with canonical memo/params",
   })
-  async buildUnsignedXdr(@Body() dto: ComposeTransactionDto, @Req() req: Request) {
-    const result = await this.tracing.traceCompose(
-      `build:${dto.contractId}::${dto.method}`,
-      () => this.transactionService.composeTransaction(dto),
-    );
+  async buildUnsignedXdr(
+    @Body() dto: ComposeTransactionDto,
+    @Req() req: Request,
+  ) {
+    const result = await this.transactionService.composeTransaction(dto);
     return { ...result, correlationId: correlationIdOf(req) };
   }
 
   @Post("simulate")
+  @RateLimitTier("mutation")
   @HttpCode(HttpStatus.OK)
   @UseGuards(NetworkSafetyGuard, ContractMethodAllowlistGuard)
   @RequiresFlag(TESTNET_CONTRACT_WRITES_FLAG)
+  @EmergencyClassification(
+    "blocked",
+    "Simulates contract operations via Soroban RPC; submits to the RPC network, must stop when the kill switch fires.",
+  )
   @UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
   @ApiOperation({
     summary: "Simulate contract operations with deterministic failure reasons",
   })
-  async simulateOperation(@Body() dto: SimulateOperationDto, @Req() req: Request) {
-    const result = await this.tracing.traceSimulate(
-      `simulate:${dto.contractId}::${dto.method}`,
-      () => this.transactionService.simulateOperation(dto),
-    );
+  async simulateOperation(
+    @Body() dto: SimulateOperationDto,
+    @Req() req: Request,
+  ) {
+    const result = await this.transactionService.simulateOperation(dto);
     return { ...result, correlationId: correlationIdOf(req) };
   }
 
   @Post("submit")
+  @RateLimitTier("mutation")
   @HttpCode(HttpStatus.OK)
   @UseGuards(NetworkSafetyGuard)
   @RequiresFlag(TESTNET_CONTRACT_WRITES_FLAG)
+  @EmergencyClassification(
+    "blocked",
+    "Submits a signed transaction to the Stellar network — highest-risk write; must be blocked immediately on emergency.",
+  )
   @UsePipes(new ValidationPipe({ transform: true, whitelist: true }))
   @ApiOperation({
     summary: "Submit an already-signed transaction with idempotency support",

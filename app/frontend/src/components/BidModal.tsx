@@ -1,9 +1,8 @@
 "use client";
 
 import { useState } from "react";
-import { MarketplaceListing, formatCountdown, placeBid } from "@/hooks/marketplaceApi";
-import { resolvePublicKey } from "@/lib/publicKey";
-import { useFocusTrap } from "@/hooks/useFocusTrap";
+import { MarketplaceListing, formatCountdown, placeBid, BidErrorCode } from "@/hooks/marketplaceApi";
+import { useWallet } from "@/hooks/useWallet";
 import { SigningSummary } from "./SigningSummary";
 import { detectWallets } from "@/lib/wallet/detectWallets";
 import { connectWallet, signMessage } from "@/lib/wallet/walletSigning";
@@ -18,9 +17,11 @@ type BidModalProps = {
 type BidState = "idle" | "loading" | "success" | "error";
 
 export function BidModal({ listing, onClose, onBidSuccess }: BidModalProps) {
+  const { wallet } = useWallet();
   const [amount, setAmount] = useState("");
   const [bidState, setBidState] = useState<BidState>("idle");
   const [errorMsg, setErrorMsg] = useState("");
+  const [errorCode, setErrorCode] = useState<BidErrorCode | null>(null);
   const [showPreview, setShowPreview] = useState(false);
   const modalRef = useFocusTrap<HTMLDivElement>(
     Boolean(listing),
@@ -35,25 +36,19 @@ export function BidModal({ listing, onClose, onBidSuccess }: BidModalProps) {
     if (!listing || !isValid) return;
     setBidState("loading");
     setErrorMsg("");
+    setErrorCode(null);
 
-    const signedAt = Date.now();
-    const bidderPublicKey = resolvePublicKey();
-    const wallet = detectWallets().find((candidate) => candidate.available);
-    if (!wallet) {
-      setBidState("error");
-      setErrorMsg("Connect a Stellar wallet to authorize this bid.");
-      return;
-    }
-    const message = `quickex:marketplace:bid:${listing.id}:${bidderPublicKey}:${parsedAmount}:${signedAt}`;
-    const connectedKey = await connectWallet(wallet.id);
-    const signature = await signMessage(wallet.id, message);
-    const result = await placeBid(listing.id, parsedAmount, signature, signedAt, connectedKey);
+    const result = await placeBid(listing.id || listing.username, parsedAmount, {
+      listingId: listing.id,
+      bidderPublicKey: wallet.publicKey || undefined,
+    });
     if (result.success) {
       setBidState("success");
       onBidSuccess(listing.username, parsedAmount);
     } else {
       setBidState("error");
       setErrorMsg(result.reason);
+      setErrorCode(result.code || "unknown");
     }
   }
 
@@ -61,6 +56,7 @@ export function BidModal({ listing, onClose, onBidSuccess }: BidModalProps) {
     setBidState("idle");
     setAmount("");
     setErrorMsg("");
+    setErrorCode(null);
     setShowPreview(false);
     onClose();
   }
@@ -92,11 +88,11 @@ export function BidModal({ listing, onClose, onBidSuccess }: BidModalProps) {
                 <span className="text-foreground font-bold">@{listing.username}</span>.
               </p>
               <div className="p-4 bg-indigo-500/10 rounded-2xl border border-indigo-500/20 text-left text-xs text-subtle font-mono">
-                <p className="font-bold text-indigo-400 mb-1">Bid submitted ✓</p>
-                <p>Listing: @{listing.username}</p>
+                <p className="font-bold text-indigo-400 mb-1">bid recorded ✓</p>
+                <p>Network: Stellar Testnet</p>
                 <p>Asset: USDC</p>
                 <p>Amount: {parsedAmount}.00 USDC</p>
-                <p>The seller can review your offer.</p>
+                <p>Status: off-chain bid registered</p>
               </div>
               <button
                 onClick={handleClose}
@@ -177,8 +173,40 @@ export function BidModal({ listing, onClose, onBidSuccess }: BidModalProps) {
 
               {/* Error */}
               {bidState === "error" && (
-                <div className="mb-4 px-4 py-3 rounded-xl bg-red-500/10 border border-red-500/20 text-xs text-red-400 font-bold">
-                  ⚠ {errorMsg}
+                <div
+                  data-testid="bid-error-banner"
+                  role="alert"
+                  className={`mb-4 px-4 py-3 rounded-xl border text-xs font-bold flex items-start gap-2.5 ${
+                    errorCode === "network"
+                      ? "bg-amber-500/10 border-amber-500/30 text-amber-300"
+                      : errorCode === "insufficient_funds"
+                      ? "bg-rose-500/10 border-rose-500/30 text-rose-300"
+                      : errorCode === "validation"
+                      ? "bg-yellow-500/10 border-yellow-500/30 text-yellow-300"
+                      : "bg-red-500/10 border-red-500/20 text-red-400"
+                  }`}
+                >
+                  <span className="text-base shrink-0 leading-none">
+                    {errorCode === "network" && "🌐"}
+                    {errorCode === "insufficient_funds" && "💳"}
+                    {errorCode === "validation" && "⚠️"}
+                    {errorCode !== "network" &&
+                      errorCode !== "insufficient_funds" &&
+                      errorCode !== "validation" &&
+                      "⚠"}
+                  </span>
+                  <div className="flex-1">
+                    <p className="uppercase tracking-wider text-[10px] font-black opacity-80 mb-0.5">
+                      {errorCode === "network" && "Network Connection Error"}
+                      {errorCode === "insufficient_funds" && "Insufficient Funds Error"}
+                      {errorCode === "validation" && "Validation Error"}
+                      {errorCode !== "network" &&
+                        errorCode !== "insufficient_funds" &&
+                        errorCode !== "validation" &&
+                        "Bid Error"}
+                    </p>
+                    <p className="leading-relaxed">{errorMsg}</p>
+                  </div>
                 </div>
               )}
 
@@ -187,7 +215,7 @@ export function BidModal({ listing, onClose, onBidSuccess }: BidModalProps) {
                 <span className="text-amber-400 mt-0.5">🔑</span>
                 <div className="text-[11px] text-amber-400/80 leading-relaxed">
                   <p className="font-bold mb-1">Wallet Connection Required</p>
-                  <p>Confirming will request a signature from your Stellar wallet (Freighter/Lobstr). No funds will be deducted until auction ends.</p>
+                  <p>Confirming will submit your bid as an off-chain record. No wallet signature or fund deduction occurs until the auction ends.</p>
                 </div>
               </div>
 
@@ -252,10 +280,10 @@ export function BidModal({ listing, onClose, onBidSuccess }: BidModalProps) {
                     {bidState === "loading" ? (
                       <>
                         <span className="inline-block w-4 h-4 border-2 border-white/30 border-t-white rounded-full animate-spin" />
-                        Signing...
+                        Placing Bid...
                       </>
                     ) : (
-                      "Submit Bid"
+                      "Place Bid"
                     )}
                   </button>
                 </div>
