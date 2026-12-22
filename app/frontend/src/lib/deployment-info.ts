@@ -75,6 +75,28 @@ export function getDeploymentInfo(): DeploymentInfo {
 }
 
 /**
+ * Removes credentials, query strings and fragments from a URL before it is
+ * shown or copied from the diagnostics panel. This prevents preview URLs with
+ * embedded tokens from leaking internal details.
+ */
+export function sanitizePublicUrl(url: string | null): string | null {
+  if (!url) return null;
+  try {
+    const parsed = new URL(url);
+    parsed.username = "";
+    parsed.password = "";
+    parsed.search = "";
+    parsed.hash = "";
+    return parsed.toString().replace(/\/$/, "");
+  } catch {
+    return url
+      .replace(/\/\/[^/@]+@/, "//")
+      .replace(/[?#].*$/, "")
+      .replace(/\/$/, "");
+  }
+}
+
+/**
  * Returns true when the diagnostics panel should be visible.
  *
  * Hidden only when both of these are true:

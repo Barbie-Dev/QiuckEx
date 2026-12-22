@@ -3,6 +3,7 @@ import { NextIntlClientProvider } from "next-intl";
 import { getLocale, getMessages } from "next-intl/server";
 import { Header } from "@/components/Header";
 import { StagingBanner } from "@/components/StagingBanner";
+import { FooterDiagnostics } from "@/components/FooterDiagnostics";
 import { EnvGuard } from "@/components/EnvGuard";
 import { OnboardingModal } from "@/components/onboarding/OnboardingModal";
 import { NotificationCenterProvider } from "@/components/NotificationCenterProvider";
@@ -101,6 +102,7 @@ export default async function RootLayout({
                         </a>
                         <a href="#">Terms</a>
                         <a href="#">Privacy</a>
+                        <FooterDiagnostics />
                       </div>
                     </div>
                   </footer>
