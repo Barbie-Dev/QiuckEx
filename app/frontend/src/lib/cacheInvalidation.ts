@@ -158,3 +158,18 @@ export function notifyPaymentCompleted(params: {
 }): void {
   cacheInvalidator.invalidate("payment_completed", params);
 }
+
+/**
+ * Account epoch and account-scoped namespacing live in `accountEpoch.ts`
+ * (no dependencies, safe to import from API hooks). Re-exported here so cache
+ * invalidation has one entry point.
+ */
+export {
+  accountNamespace,
+  accountScopedStorageKey,
+  beginAccountRequest,
+  getAccountEpoch,
+  getAccountState,
+  setAccountPublicKey,
+  subscribeAccountEpoch,
+} from "./accountEpoch";

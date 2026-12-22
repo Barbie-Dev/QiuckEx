@@ -9,6 +9,7 @@ import {
   useMemo,
   useRef,
   useState,
+  useSyncExternalStore,
   type ReactNode,
 } from "react";
 import {
@@ -16,6 +17,13 @@ import {
   sortNotifications,
   type StoredNotification,
 } from "@/lib/notifications";
+import { resolveAuthenticatedPublicKey } from "@/lib/publicKey";
+import {
+  accountScopedStorageKey,
+  beginAccountRequest,
+  getAccountEpoch,
+  subscribeAccountEpoch,
+} from "@/lib/accountEpoch";
 import {
   fetchNotifications,
   markAllNotificationsRead,
@@ -40,6 +48,10 @@ const NotificationCenterContext =
   createContext<NotificationCenterContextValue | null>(null);
 
 /**
+ * Notifications belong to the active account. The provider is remounted on every
+ * account change (keyed by account epoch), so no notification from the previous
+ * account can remain in state, and in-flight requests from it are discarded.
+ */
  * Applies locally persisted read-state on top of live backend notifications.
  * The backend is the source of truth for the list itself; localStorage only
  * remembers read timestamps so optimistic updates survive a refresh.
@@ -89,6 +101,28 @@ export function NotificationCenterProvider({
 }: {
   children: ReactNode;
 }) {
+  const epoch = useSyncExternalStore(
+    subscribeAccountEpoch,
+    getAccountEpoch,
+    getAccountEpoch,
+  );
+  return (
+    <NotificationCenterProviderInner key={epoch}>
+      {children}
+    </NotificationCenterProviderInner>
+  );
+}
+
+function NotificationCenterProviderInner({
+  children,
+}: {
+  children: ReactNode;
+}) {
+  // Per-account cache key, so a cached list from one account is never restored for another.
+  const storageKey = accountScopedStorageKey(NOTIFICATION_STORAGE_KEY);
+  const [notifications, setNotifications] = useState<StoredNotification[]>(
+    [],
+  );
   const [notifications, setNotifications] = useState<StoredNotification[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   const [degraded, setDegraded] = useState(false);
@@ -98,6 +132,39 @@ export function NotificationCenterProvider({
   const loadNotifications = useCallback(async () => {
     setIsLoading(true);
 
+    const request = beginAccountRequest();
+    try {
+      const result = await fetchInAppNotifications(publicKey);
+      // Drop responses that arrive after the account changed.
+      if (!request.isCurrent()) return;
+      setNotifications(result.notifications);
+      setUnreadCount(result.unreadCount);
+    } finally {
+      request.finish();
+    }
+  }, []);
+
+  useEffect(() => {
+    try {
+      const storedValue = window.localStorage.getItem(storageKey);
+
+      if (storedValue) {
+        const parsedValue = JSON.parse(storedValue) as StoredNotification[];
+        setNotifications(sortNotifications(parsedValue));
+        setUnreadCount(
+          parsedValue.filter((notification) => !notification.readAt).length,
+        );
+      }
+    } catch (error) {
+      console.error("Unable to restore notifications", error);
+    } finally {
+      setHasHydrated(true);
+    }
+
+    void refreshFromBackend().catch(() => {
+      // The cached notifications are the offline fallback.
+    });
+  }, [refreshFromBackend, storageKey]);
     const { notifications: liveNotifications, degraded: isDegraded } =
       await fetchNotifications();
 
@@ -119,11 +186,8 @@ export function NotificationCenterProvider({
       return;
     }
 
-    window.localStorage.setItem(
-      NOTIFICATION_STORAGE_KEY,
-      JSON.stringify(notifications),
-    );
-  }, [hasHydrated, notifications]);
+    window.localStorage.setItem(storageKey, JSON.stringify(notifications));
+  }, [hasHydrated, notifications, storageKey]);
 
   const unreadCount = useMemo(
     () =>

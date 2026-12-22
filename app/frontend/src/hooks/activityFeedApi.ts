@@ -1,6 +1,7 @@
 import { getQuickexApiBase } from "@/lib/api";
 import { createQuickexClient } from "@quickex/api-client";
 import { resolvePublicKey } from "@/lib/publicKey";
+import { beginAccountRequest } from "@/lib/accountEpoch";
 import { logWarning } from "@/lib/logger";
 
 /**
@@ -147,6 +148,16 @@ export async function fetchActivityFeed(
   cursor?: string,
   publicKey: string = resolvePublicKey(),
 ): Promise<ActivityFeedResponse> {
+  // Aborted on account switch. A response that arrives after the switch is
+  // reported as degraded and never mapped into items for the new account.
+  const request = beginAccountRequest();
+  try {
+    const url = new URL(`${getQuickexApiBase()}/payments/recent`);
+    url.searchParams.set("address", publicKey);
+    url.searchParams.set("limit", String(limit));
+    if (cursor) url.searchParams.set("cursor", cursor);
+
+    const res = await fetch(url.toString(), { method: "GET", signal: request.signal });
   const publicKey = resolvePublicKey();
   const client = createQuickexClient({ baseUrl: getQuickexApiBase() });
 
@@ -168,6 +179,10 @@ export async function fetchActivityFeed(
       );
     }
 
+    const data = (await res.json()) as BackendResponse;
+    if (!request.isCurrent()) {
+      return { items: [], degraded: true, error: "Account changed while loading." };
+    }
     return {
       items: (data?.items ?? []).map(mapToActivityItem),
       degraded: false,
@@ -178,5 +193,7 @@ export async function fetchActivityFeed(
       degraded: true,
       error: error instanceof Error ? error.message : "Activity feed is unavailable.",
     };
+  } finally {
+    request.finish();
   }
 }
