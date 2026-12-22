@@ -5,8 +5,17 @@ use crate::types::{GovernanceAction, GovernanceConfig, GovernanceProposal};
 use soroban_sdk::{Address, Env, Vec};
 
 pub const MIN_TIMELOCK_SECS: u64 = 86_400;
+pub const MIN_DISPUTE_TIMEOUT_SECS: u64 = 3_600;
+pub const MAX_DISPUTE_TIMEOUT_SECS: u64 = 30 * 86_400;
 const MIN_SIGNERS: u32 = 2;
 const MAX_SIGNERS: u32 = 16;
+
+fn validate_dispute_timeout(timeout_secs: u64) -> Result<(), QuickexError> {
+    if timeout_secs < MIN_DISPUTE_TIMEOUT_SECS || timeout_secs > MAX_DISPUTE_TIMEOUT_SECS {
+        return Err(QuickexError::InvalidGovernanceConfig);
+    }
+    Ok(())
+}
 
 fn validate_signers(signers: &Vec<Address>, threshold: u32) -> Result<(), QuickexError> {
     let count = signers.len();
@@ -107,6 +116,7 @@ fn validate_action(env: &Env, action: &GovernanceAction) -> Result<(), QuickexEr
         GovernanceAction::SetTimelock(seconds) if *seconds < MIN_TIMELOCK_SECS => {
             Err(QuickexError::InvalidGovernanceConfig)
         }
+        GovernanceAction::SetDisputeTimeout(seconds) => validate_dispute_timeout(*seconds),
         GovernanceAction::Upgrade(_, version) => {
             if storage::is_upgrade_in_progress(env) {
                 return Err(QuickexError::UpgradeAlreadyInProgress);
@@ -272,6 +282,17 @@ pub fn execute(env: &Env, proposal_id: u64) -> Result<(), QuickexError> {
             storage::set_governance_config(env, &new_config);
             events::publish_governance_config_changed(env, &new_config);
         }
+        GovernanceAction::SetDisputeTimeout(timeout_secs) => {
+            validate_dispute_timeout(*timeout_secs)?;
+            storage::set_dispute_timeout_secs(env, *timeout_secs);
+            let updated_config = GovernanceConfig {
+                signers: current_config.signers.clone(),
+                threshold: current_config.threshold,
+                timelock_secs: current_config.timelock_secs,
+            };
+            events::publish_governance_config_changed(env, &updated_config);
+            Ok(())
+        }
         GovernanceAction::Upgrade(wasm_hash, version) => {
             if storage::is_upgrade_in_progress(env) {
                 return Err(QuickexError::UpgradeAlreadyInProgress);
@@ -319,4 +340,16 @@ pub fn finalize_upgrade(env: &Env, new_schema_version: u32) -> Result<(), Quicke
     let wasm_hash = env.deployer().current_contract_wasm_hash();
     events::publish_upgrade_finalized(env, &wasm_hash, old_version, new_schema_version);
     Ok(())
+}
+pub fn is_active_signer(env: &Env, signer: &Address) -> bool {
+    storage::get_governance_config(env)
+        .map(|config| config.signers.contains(signer))
+        .unwrap_or(false)
+}
+
+/// Returns the configured dispute arbitration timeout in seconds.
+/// Falls back to `MAX_DISPUTE_TIMEOUT_SECS` when unset so disputed escrows
+/// always remain resolvable without an emergency upgrade.
+pub fn get_dispute_timeout_secs(env: &Env) -> u64 {
+    storage::get_dispute_timeout_secs(env).unwrap_or(MAX_DISPUTE_TIMEOUT_SECS)
 }

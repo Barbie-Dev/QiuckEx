@@ -1,6 +1,8 @@
 import i18n from "i18next";
 import { getQuickexApiBase } from "@/lib/api";
 import { resolvePublicKey } from "@/lib/publicKey";
+import { beginAccountRequest } from "@/lib/accountEpoch";
+import { logWarning } from "@/lib/logger";
 
 export type DateRange = "24h" | "7d" | "30d" | "all";
 
@@ -240,20 +242,31 @@ export async function fetchAnalytics(
   url.searchParams.set("endDate", endDate);
   url.searchParams.set("interval", interval);
 
+  // Aborted on account switch. A stale result is returned but never cached,
+  // so it cannot be served to the account that is active now.
+  const request = beginAccountRequest();
   try {
-    const res = await fetch(url.toString(), { method: "GET" });
+    const res = await fetch(url.toString(), { method: "GET", signal: request.signal });
     if (!res.ok) {
       throw new Error(`Analytics request failed with status ${res.status}`);
     }
     const report = (await res.json()) as ApiReport;
     const parsed = toUiModel(report);
-    analyticsCache[cacheKey] = parsed;
+    if (request.isCurrent()) {
+      analyticsCache[cacheKey] = parsed;
+    }
     return parsed;
   } catch (error) {
+    if (!request.isCurrent()) {
+      return fallbackEmpty();
+    }
     console.warn("Falling back to empty analytics data:", error);
+    logWarning("Falling back to empty analytics data:", error);
     const empty = fallbackEmpty();
     analyticsCache[cacheKey] = empty;
     return empty;
+  } finally {
+    request.finish();
   }
 }
 

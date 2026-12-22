@@ -1,107 +1,443 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { ActivityIndicator, RefreshControl, ScrollView, StyleSheet, Text, View } from "react-native";
-import { useLocalSearchParams } from "expo-router";
+import { useLocalSearchParams, useRouter } from "expo-router";
+import React from "react";
+import {
+  ActivityIndicator,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  View,
+} from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 
+import { useEscrowDetail } from "../../hooks/useEscrowDetail";
+import { useWallet } from "../../hooks/useWallet";
+import {
+  formatEscrowAmount,
+  getEscrowStatus,
+  type EscrowDetail,
+  type EscrowStatus,
+  type EscrowTimestamp,
+} from "../../services/escrow";
 import { useTheme } from "../../src/theme/ThemeContext";
-import { fetchEscrowSummary, type EscrowSummary } from "../../services/escrow";
+import type { ThemeTokens } from "../../src/theme/tokens";
 
 export default function EscrowDetailScreen() {
   const { theme } = useTheme();
-  const params = useLocalSearchParams<{ id: string; status?: string }>();
-  const [escrow, setEscrow] = useState<EscrowSummary | null>(null);
-  const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const loadEscrow = useCallback(async (isRefresh = false) => {
-    if (!params.id) return;
-    if (isRefresh) setRefreshing(true);
-    else setLoading(true);
-    setError(null);
-
-    try {
-      setEscrow(await fetchEscrowSummary(params.id));
-    } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : "Unable to load escrow.");
-    } finally {
-      setLoading(false);
-      setRefreshing(false);
-    }
-  }, [params.id]);
-
-  useEffect(() => {
-    void loadEscrow();
-  }, [loadEscrow]);
-
-  const status = escrow
-    ? escrow.released
-      ? "Released"
-      : escrow.refunded
-        ? "Refunded"
-        : escrow.expired
-          ? "Expired"
-          : "Pending"
-    : params.status ?? "Unknown";
+  const router = useRouter();
+  const params = useLocalSearchParams<{ id?: string | string[] }>();
+  const id = Array.isArray(params.id) ? params.id[0] : params.id;
+  const { state, refresh } = useEscrowDetail(id);
+  const { wallet } = useWallet();
 
   return (
     <SafeAreaView style={[styles.container, { backgroundColor: theme.background }]}>
-      <ScrollView
-        contentContainerStyle={styles.content}
-        refreshControl={<RefreshControl refreshing={refreshing} onRefresh={() => void loadEscrow(true)} />}
-      >
-        <View
-          style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}
+      <View style={[styles.navBar, { borderBottomColor: theme.border }]}>
+        <Pressable
+          onPress={() => router.back()}
+          style={styles.navAction}
+          accessibilityRole="button"
+          accessibilityLabel="Go back"
         >
-          <Text style={[styles.title, { color: theme.textPrimary }]}>Escrow Detail</Text>
-          <Text style={[styles.id, { color: theme.textSecondary }]}>{escrow?.id ?? params.id}</Text>
-          {loading ? <ActivityIndicator color={theme.textPrimary} /> : null}
-          {error ? <Text style={[styles.error, { color: "#DC2626" }]}>{error}</Text> : null}
-          {escrow ? (
-            <>
-              <View style={[styles.status, { borderColor: theme.border }]}>
-                <Text style={[styles.label, { color: theme.textSecondary }]}>Status</Text>
-                <Text style={[styles.statusValue, { color: theme.textPrimary }]}>{status}</Text>
-              </View>
-              <DetailRow label="Amount" value={`${escrow.amount} ${escrow.assetCode}`} theme={theme} />
-              <DetailRow label="Depositor" value={escrow.depositor} theme={theme} />
-              <DetailRow label="Beneficiary" value={escrow.beneficiary} theme={theme} />
-              <DetailRow label="Expiry ledger" value={String(escrow.expiryLedger)} theme={theme} />
-            </>
+          <Text style={[styles.navActionText, { color: theme.link }]}>← Back</Text>
+        </Pressable>
+        <Text style={[styles.navTitle, { color: theme.textPrimary }]}>Escrow Detail</Text>
+        <Pressable
+          onPress={() => void refresh()}
+          style={[styles.navAction, styles.refreshAction]}
+          accessibilityRole="button"
+          accessibilityLabel="Refresh escrow details"
+        >
+          <Text style={[styles.navActionText, { color: theme.link }]}>Refresh</Text>
+        </Pressable>
+      </View>
+
+      {state.status === "loading" && (
+        <View style={styles.center}>
+          <ActivityIndicator size="large" color={theme.primary} />
+          <Text style={[styles.stateText, { color: theme.textSecondary }]}>
+            Loading escrow…
+          </Text>
+        </View>
+      )}
+
+      {state.status === "error" && (
+        <View style={styles.center}>
+          <Text style={[styles.errorText, { color: theme.status.error }]}>
+            {state.notFound
+              ? "This escrow could not be found or has expired."
+              : state.error}
+          </Text>
+          {!state.notFound ? (
+            <Pressable
+              style={[styles.retryButton, { backgroundColor: theme.buttonPrimaryBg }]}
+              onPress={() => void refresh()}
+              accessibilityRole="button"
+            >
+              <Text style={[styles.retryText, { color: theme.buttonPrimaryText }]}>Retry</Text>
+            </Pressable>
           ) : null}
         </View>
-      </ScrollView>
+      )}
+
+      {state.status === "success" ? (
+        <ScrollView contentContainerStyle={styles.content} showsVerticalScrollIndicator={false}>
+          <EscrowContent
+            detail={state.detail}
+            viewerPublicKey={wallet.publicKey}
+            theme={theme}
+          />
+        </ScrollView>
+      ) : null}
     </SafeAreaView>
   );
 }
 
-function DetailRow({ label, value, theme }: { label: string; value: string; theme: { textPrimary: string; textSecondary: string } }) {
+function EscrowContent({
+  detail,
+  viewerPublicKey,
+  theme,
+}: {
+  detail: EscrowDetail;
+  viewerPublicKey?: string;
+  theme: ThemeTokens;
+}) {
+  const status = getEscrowStatus(detail);
+  const statusColor = getStatusColor(status, theme);
+  const depositor = detail.depositor || "Not disclosed";
+  const beneficiary = detail.beneficiary || "Not disclosed";
+  const counterparty = getCounterparty(detail, viewerPublicKey);
+  const amount = formatEscrowAmount(detail.amount);
+  const assetCode = detail.assetCode?.trim() || "Unknown asset";
+  const timestampRows = getTimestampRows(detail, status);
+
   return (
-    <View style={styles.row}>
-      <Text style={[styles.label, { color: theme.textSecondary }]}>{label}</Text>
-      <Text style={[styles.value, { color: theme.textPrimary }]}>{value}</Text>
+    <>
+      <View style={[styles.card, styles.summaryCard, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+        <View style={styles.cardTop}>
+          <Text style={[styles.sectionEyebrow, { color: theme.textMuted }]}>ESCROW</Text>
+          <View style={[styles.statusBadge, { borderColor: statusColor, backgroundColor: theme.surface }]}>
+            <Text style={[styles.statusText, { color: statusColor }]}>{statusLabel(status)}</Text>
+          </View>
+        </View>
+
+        <View style={styles.amountBlock}>
+          <Text style={[styles.amount, { color: theme.textPrimary }]}>{amount}</Text>
+          <Text style={[styles.assetCode, { color: theme.textSecondary }]}>{assetCode}</Text>
+        </View>
+
+        <DetailRow label="Escrow ID" value={formatIdentifier(detail.id)} theme={theme} />
+        <DetailRow
+          label={counterparty ? "Counterparty" : "Escrow parties"}
+          value={
+            counterparty
+              ? formatAddress(counterparty)
+              : `Depositor ${formatAddress(depositor)} · Beneficiary ${formatAddress(beneficiary)}`
+          }
+          theme={theme}
+        />
+      </View>
+
+      <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+        <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>Participants</Text>
+        <DetailRow label="Depositor" value={formatAddress(depositor)} theme={theme} />
+        <DetailRow label="Beneficiary" value={formatAddress(beneficiary)} theme={theme} />
+      </View>
+
+      <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+        <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>Timing</Text>
+        {timestampRows.length > 0 ? (
+          timestampRows.map((row) => (
+            <DetailRow key={row.label} label={row.label} value={row.value} theme={theme} />
+          ))
+        ) : (
+          <Text style={[styles.bodyText, { color: theme.textSecondary }]}>No timing details were returned.</Text>
+        )}
+      </View>
+
+      <View style={[styles.card, { backgroundColor: theme.surface, borderColor: theme.border }]}>
+        <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>Actions</Text>
+        <Text style={[styles.bodyText, { color: theme.textSecondary }]}>
+          {actionGuidance(status)}
+        </Text>
+        <Text style={[styles.actionNote, { color: theme.textMuted }]}>
+          These next steps are informational only: the escrow detail endpoint is read-only, and this mobile app does not yet have secure wallet signing for escrow transactions. No release, dispute, refund, or cancellation transaction is submitted from this screen.
+        </Text>
+      </View>
+    </>
+  );
+}
+
+function DetailRow({
+  label,
+  value,
+  theme,
+}: {
+  label: string;
+  value: string;
+  theme: ThemeTokens;
+}) {
+  return (
+    <View style={styles.detailRow}>
+      <Text style={[styles.rowLabel, { color: theme.textMuted }]}>{label}</Text>
+      <Text selectable style={[styles.rowValue, { color: theme.textSecondary }]}>
+        {value}
+      </Text>
     </View>
   );
 }
 
+function getCounterparty(detail: EscrowDetail, viewerPublicKey?: string): string | null {
+  if (!viewerPublicKey) return null;
+
+  const viewer = viewerPublicKey.toLowerCase();
+  if (detail.depositor && viewer === detail.depositor.toLowerCase()) {
+    return detail.beneficiary || null;
+  }
+  if (detail.beneficiary && viewer === detail.beneficiary.toLowerCase()) {
+    return detail.depositor || null;
+  }
+  return null;
+}
+
+function getTimestampRows(detail: EscrowDetail, status: EscrowStatus): { label: string; value: string }[] {
+  const rows: { label: string; value: string }[] = [];
+  const createdAt = formatTimestamp(detail.createdAt ?? detail.created_at);
+  const updatedAt = formatTimestamp(detail.updatedAt ?? detail.updated_at);
+  const expiresAt = detail.expiresAt ?? detail.expires_at;
+  const releasedAt = formatTimestamp(detail.releasedAt ?? detail.released_at);
+  const refundedAt = formatTimestamp(detail.refundedAt ?? detail.refunded_at);
+
+  if (createdAt) rows.push({ label: "Created", value: createdAt });
+  if (updatedAt) rows.push({ label: "Updated", value: updatedAt });
+
+  let expiryValue: string | null = null;
+  if (expiresAt !== undefined && expiresAt !== null && expiresAt !== "") {
+    const expiryNumber = typeof expiresAt === "number" ? expiresAt : Number(expiresAt);
+    expiryValue = expiryNumber === 0 ? "No expiry" : formatTimestamp(expiresAt);
+  }
+  if (expiryValue) {
+    rows.push({ label: "Expires", value: expiryValue });
+  } else if (detail.expiryLedger !== undefined && detail.expiryLedger !== null) {
+    const expiryLedger = Number(detail.expiryLedger);
+    rows.push({
+      label: "Expires at ledger",
+      value: Number.isFinite(expiryLedger) && expiryLedger > 0 ? `#${Math.trunc(expiryLedger)}` : "No expiry",
+    });
+  }
+
+  if (status === "released" && releasedAt) rows.push({ label: "Released", value: releasedAt });
+  if ((status === "refunded" || status === "cancelled") && refundedAt) {
+    rows.push({ label: "Refunded", value: refundedAt });
+  }
+  return rows;
+}
+
+function formatTimestamp(value: EscrowTimestamp | undefined): string | null {
+  if (value === undefined || value === null || value === "") return null;
+
+  let date: Date;
+  if (typeof value === "number" || /^\d+(?:\.\d+)?$/.test(value)) {
+    const numericValue = Number(value);
+    if (!Number.isFinite(numericValue) || numericValue === 0) return null;
+    date = new Date(Math.abs(numericValue) < 1_000_000_000_000 ? numericValue * 1000 : numericValue);
+  } else {
+    date = new Date(value);
+  }
+
+  if (Number.isNaN(date.getTime())) return null;
+  return date.toLocaleString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
+function formatAddress(value: string): string {
+  if (!value || value === "Not disclosed") return value;
+  if (value.length <= 20) return value;
+  return `${value.slice(0, 8)}…${value.slice(-8)}`;
+}
+
+function formatIdentifier(value: string): string {
+  if (!value) return "Unknown";
+  if (value.length <= 28) return value;
+  return `${value.slice(0, 12)}…${value.slice(-10)}`;
+}
+
+function statusLabel(status: EscrowStatus): string {
+  const labels: Record<EscrowStatus, string> = {
+    open: "Open",
+    disputed: "Disputed",
+    released: "Released",
+    refunded: "Refunded",
+    cancelled: "Cancelled",
+    expired: "Expired",
+    unknown: "Unknown",
+  };
+  return labels[status];
+}
+
+function getStatusColor(status: EscrowStatus, theme: ThemeTokens): string {
+  switch (status) {
+    case "released":
+      return theme.status.success;
+    case "open":
+      return theme.status.info;
+    case "disputed":
+    case "expired":
+      return theme.status.warning;
+    case "refunded":
+    case "cancelled":
+      return theme.textMuted;
+    case "unknown":
+      return theme.textSecondary;
+  }
+}
+
+function actionGuidance(status: EscrowStatus): string {
+  switch (status) {
+    case "open":
+      return "Possible next steps are release by the beneficiary or opening a dispute when an arbiter is configured; both require on-chain authorization.";
+    case "disputed":
+      return "The funds are locked. The next step is resolution by the assigned arbiter or arbiters.";
+    case "expired":
+      return "The owner may be able to refund this escrow if the contract's expiry rules allow it.";
+    case "released":
+      return "The escrow has been released. No further action is available.";
+    case "refunded":
+    case "cancelled":
+      return "The escrow has been refunded or cancelled. No further action is available.";
+    case "unknown":
+      return "The backend returned an escrow state this version of the app does not recognize. Refresh the details before taking action.";
+  }
+}
+
 const styles = StyleSheet.create({
   container: { flex: 1 },
-  content: { padding: 24 },
-  card: {
-    borderWidth: 1,
-    borderRadius: 16,
-    padding: 16,
-    gap: 16,
+  navBar: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: 1,
   },
-  title: {
-    fontSize: 22,
+  navAction: {
+    width: 68,
+    paddingVertical: 4,
+  },
+  refreshAction: {
+    alignItems: "flex-end",
+  },
+  navActionText: {
+    fontSize: 14,
+    fontWeight: "600",
+  },
+  navTitle: {
+    flex: 1,
+    fontSize: 17,
+    fontWeight: "700",
+    textAlign: "center",
+  },
+  center: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 14,
+    paddingHorizontal: 32,
+  },
+  stateText: {
+    fontSize: 15,
+    textAlign: "center",
+  },
+  errorText: {
+    fontSize: 15,
+    textAlign: "center",
+  },
+  retryButton: {
+    paddingVertical: 12,
+    paddingHorizontal: 28,
+    borderRadius: 12,
+  },
+  retryText: {
+    fontSize: 15,
     fontWeight: "700",
   },
-  id: { fontSize: 13 },
-  status: { borderTopWidth: 1, borderBottomWidth: 1, paddingVertical: 12, gap: 4 },
-  label: { fontSize: 12, textTransform: "uppercase", letterSpacing: 0.5 },
-  statusValue: { fontSize: 18, fontWeight: "700" },
-  row: { gap: 4 },
-  value: { fontSize: 15 },
-  error: { fontSize: 15 },
+  content: {
+    padding: 16,
+    gap: 14,
+    paddingBottom: 32,
+  },
+  card: {
+    borderRadius: 16,
+    borderWidth: 1,
+    padding: 16,
+    gap: 14,
+  },
+  summaryCard: {
+    gap: 16,
+  },
+  cardTop: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "center",
+  },
+  sectionEyebrow: {
+    fontSize: 12,
+    fontWeight: "700",
+    letterSpacing: 1,
+  },
+  statusBadge: {
+    borderWidth: 1,
+    borderRadius: 10,
+    paddingVertical: 4,
+    paddingHorizontal: 10,
+  },
+  statusText: {
+    fontSize: 12,
+    fontWeight: "700",
+  },
+  amountBlock: {
+    gap: 4,
+    paddingVertical: 4,
+  },
+  amount: {
+    fontSize: 34,
+    fontWeight: "800",
+  },
+  assetCode: {
+    fontSize: 16,
+    fontWeight: "600",
+  },
+  sectionTitle: {
+    fontSize: 17,
+    fontWeight: "700",
+  },
+  detailRow: {
+    flexDirection: "row",
+    justifyContent: "space-between",
+    alignItems: "flex-start",
+    gap: 12,
+  },
+  rowLabel: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: "600",
+  },
+  rowValue: {
+    flex: 2,
+    fontSize: 14,
+    fontWeight: "600",
+    textAlign: "right",
+  },
+  bodyText: {
+    fontSize: 14,
+    lineHeight: 21,
+  },
+  actionNote: {
+    fontSize: 12,
+    lineHeight: 18,
+  },
 });

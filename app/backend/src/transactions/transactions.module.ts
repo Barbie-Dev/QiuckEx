@@ -11,8 +11,7 @@ import { MetricsModule } from "../metrics/metrics.module";
 import { FeatureFlagsModule } from "../feature-flags/feature-flags.module";
 import { ContractsModule } from "../contracts/contracts.module";
 import { AuditModule } from "../audit/audit.module";
-import { SentryModule } from "../sentry/sentry.module";
-import { SentryTracingService } from "../sentry/sentry-tracing.service";
+import { IdempotencyModule } from "../common/idempotency/idempotency.module";
 
 @Module({
   imports: [
@@ -22,7 +21,7 @@ import { SentryTracingService } from "../sentry/sentry-tracing.service";
     FeatureFlagsModule,
     ContractsModule,
     AuditModule,
-    SentryModule,
+    IdempotencyModule,
   ],
   controllers: [TransactionsController],
   providers: [

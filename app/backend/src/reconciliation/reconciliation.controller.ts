@@ -19,21 +19,37 @@ import { ReconciliationService } from './reconciliation.service';
 import { BackfillService, BackfillConfig, BackfillProgress, BackfillResult } from './backfill.service';
 import { AutoMatchService } from './auto-match.service';
 import { UnmatchedQueueRepository } from './unmatched-queue.repository';
-import { ReconciliationReport } from './types/reconciliation.types';
+import { ReconciliationRunRepository } from './reconciliation-run.repository';
+import { ReconciliationReport, ReconciliationRunStatus } from './types/reconciliation.types';
 import type { IncomingTransaction, MatchResult } from './types/auto-match.types';
 import { NetworkSafetyGuard } from '../feature-flags/network-safety.guard';
 import { RequiresFlag } from '../feature-flags/requires-flag.decorator';
+import { EmergencyClassification } from '../feature-flags/emergency-entrypoint-registry';
+import { RateLimitTier } from '../auth/decorators/rate-limit-group.decorator';
 import { ApiKeyGuard } from '../auth/guards/api-key.guard';
+import { RequireApiKey } from '../auth/decorators/require-api-key.decorator';
 import { RequireScopes } from '../auth/decorators/require-scopes.decorator';
-import { IndexerLagService } from '../indexer-lag/indexer-lag.service';
+import {
+  RequiresIndexerLagCheck,
+  IndexerLagPolicy,
+} from '../indexer-lag/requires-indexer-lag-check.decorator';
 
 /**
  * Admin endpoints for the reconciliation worker and auto-match engine.
- * These should be protected by an API-key guard in production.
+ * Every route requires a valid API key with the `admin` scope.
+ *
+ * Indexer lag guard (#1152): every route that *reports on* or *re-derives work
+ * from* indexed state fails closed while the indexer is behind, because
+ * reconciliation conclusions drawn from a stale index produce wrong match
+ * decisions. The two operator remedy routes (`unmatched/:id/resolve` and
+ * `DELETE unmatched/:id`) are deliberately left undecorated so that an operator
+ * can still clear the queue during a lag episode. See
+ * docs/INDEXER-LAG-GUARD-ROUTES.md.
  */
 @ApiTags('reconciliation')
 @Controller('reconciliation')
 @UseGuards(ApiKeyGuard)
+@RequireApiKey()
 @RequireScopes('admin')
 export class ReconciliationController {
   constructor(
@@ -41,13 +57,61 @@ export class ReconciliationController {
     private readonly backfill: BackfillService,
     private readonly autoMatch: AutoMatchService,
     private readonly unmatchedQueue: UnmatchedQueueRepository,
-    private readonly indexerLag: IndexerLagService,
-    private readonly reconciliation: ReconciliationService,
+    private readonly runHistory: ReconciliationRunRepository,
   ) {}
+
+  // ─── Run history (BE-124) ─────────────────────────────────────────────────
+
+  @Get('history')
+  @RequiresIndexerLagCheck(IndexerLagPolicy.FAIL_CLOSED)
+  @RateLimitTier("public-read")
+  @ApiOperation({ summary: 'List reconciliation run history with per-run summaries (operators only)' })
+  @ApiQuery({ name: 'limit', required: false, type: Number, description: 'Max rows (1–100, default 20)' })
+  @ApiQuery({ name: 'offset', required: false, type: Number, description: 'Zero-based row offset (default 0)' })
+  @ApiQuery({ name: 'status', required: false, enum: ['success', 'drift', 'failed', 'skipped'], description: 'Filter by run status' })
+  @ApiResponse({ status: 200, description: 'Paginated reconciliation run history' })
+  async listHistory(
+    @Query('limit') limit?: string,
+    @Query('offset') offset?: string,
+    @Query('status') status?: string,
+  ) {
+    const parsedLimit = Math.min(100, Math.max(1, parseInt(limit ?? '20', 10) || 20));
+    const parsedOffset = Math.max(0, parseInt(offset ?? '0', 10) || 0);
+    const parsedStatus = this.parseRunStatus(status);
+    return this.runHistory.listRuns({
+      limit: parsedLimit,
+      offset: parsedOffset,
+      status: parsedStatus,
+    });
+  }
+
+  @Get('history/:runId')
+  @RequiresIndexerLagCheck(IndexerLagPolicy.FAIL_CLOSED)
+  @RateLimitTier("public-read")
+  @ApiOperation({ summary: 'Get a single reconciliation run with per-run drift detail (operators only)' })
+  @ApiResponse({ status: 200, description: 'Reconciliation run summary and drift detail' })
+  @ApiResponse({ status: 404, description: 'Not found' })
+  async getRun(@Param('runId') runId: string) {
+    const summary = await this.runHistory.findById(runId);
+    if (!summary) {
+      throw new NotFoundException(`Reconciliation run ${runId} not found`);
+    }
+    return summary;
+  }
+
+  private parseRunStatus(status?: string): ReconciliationRunStatus | undefined {
+    if (!status) return undefined;
+    if (status === 'success' || status === 'drift' || status === 'failed' || status === 'skipped') {
+      return status;
+    }
+    return undefined;
+  }
 
   // ─── Existing reconciliation endpoints ──────────────────────────────────────
 
   @Get('status')
+  @RequiresIndexerLagCheck(IndexerLagPolicy.FAIL_CLOSED)
+  @RateLimitTier("public-read")
   @ApiOperation({ summary: 'Return the status and last report of the reconciliation worker' })
   @ApiResponse({ status: 200, description: 'Current worker status' })
   getStatus() {
@@ -80,6 +144,8 @@ export class ReconciliationController {
   }
 
   @Post('trigger')
+  @RequiresIndexerLagCheck(IndexerLagPolicy.FAIL_CLOSED)
+  @RateLimitTier("mutation")
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Manually trigger a reconciliation run (admin only)' })
   @ApiResponse({ status: 200, description: 'Reconciliation run completed' })
@@ -96,9 +162,15 @@ export class ReconciliationController {
   }
 
   @Post('backfill')
+  @RequiresIndexerLagCheck(IndexerLagPolicy.FAIL_CLOSED)
+  @RateLimitTier("mutation")
   @HttpCode(HttpStatus.OK)
   @UseGuards(NetworkSafetyGuard)
   @RequiresFlag('mainnet.contract_writes')
+  @EmergencyClassification(
+    'blocked',
+    'Triggers a ledger backfill that writes contract state; gated by mainnet.contract_writes and must stop during an incident.',
+  )
   @ApiOperation({ summary: 'Trigger a backfill job for a ledger range (admin only)' })
   @ApiResponse({ status: 200, description: 'Backfill job completed' })
   @ApiResponse({ status: 409, description: 'A backfill job is already running' })
@@ -115,6 +187,8 @@ export class ReconciliationController {
   }
 
   @Get('backfill/status')
+  @RequiresIndexerLagCheck(IndexerLagPolicy.FAIL_CLOSED)
+  @RateLimitTier("public-read")
   @ApiOperation({ summary: 'Get the current backfill job progress' })
   @ApiResponse({ status: 200, description: 'Backfill progress' })
   getBackfillStatus(): BackfillProgress | null {
@@ -124,6 +198,8 @@ export class ReconciliationController {
   // ─── Auto-match endpoints ────────────────────────────────────────────────────
 
   @Get('auto-match/status')
+  @RequiresIndexerLagCheck(IndexerLagPolicy.FAIL_CLOSED)
+  @RateLimitTier("public-read")
   @ApiOperation({ summary: 'Return the current status of the auto-match engine' })
   @ApiResponse({ status: 200, description: 'Auto-match engine status' })
   getAutoMatchStatus() {
@@ -131,6 +207,8 @@ export class ReconciliationController {
   }
 
   @Post('auto-match/trigger')
+  @RequiresIndexerLagCheck(IndexerLagPolicy.FAIL_CLOSED)
+  @RateLimitTier("mutation")
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Manually trigger an auto-match cycle (admin only)' })
   @ApiResponse({ status: 200, description: 'Cycle summary counters' })
@@ -152,6 +230,8 @@ export class ReconciliationController {
    * Useful for replaying a specific transaction or testing the scoring logic.
    */
   @Post('auto-match/process')
+  @RequiresIndexerLagCheck(IndexerLagPolicy.FAIL_CLOSED)
+  @RateLimitTier("mutation")
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Score and process a single transaction on demand (admin only)' })
   @ApiResponse({ status: 200, description: 'Match result for the supplied transaction' })
@@ -162,6 +242,8 @@ export class ReconciliationController {
   // ─── Unmatched transactions queue ────────────────────────────────────────────
 
   @Get('unmatched')
+  @RequiresIndexerLagCheck(IndexerLagPolicy.FAIL_CLOSED)
+  @RateLimitTier("public-read")
   @ApiOperation({ summary: 'List pending unmatched transactions awaiting manual review' })
   @ApiQuery({ name: 'limit', required: false, type: Number, description: 'Max rows (1–100, default 20)' })
   @ApiQuery({ name: 'offset', required: false, type: Number, description: 'Zero-based row offset (default 0)' })
@@ -176,6 +258,8 @@ export class ReconciliationController {
   }
 
   @Get('unmatched/:id')
+  @RequiresIndexerLagCheck(IndexerLagPolicy.FAIL_CLOSED)
+  @RateLimitTier("public-read")
   @ApiOperation({ summary: 'Get a single unmatched transaction by ID' })
   @ApiResponse({ status: 200, description: 'Unmatched transaction details' })
   @ApiResponse({ status: 404, description: 'Not found' })
@@ -192,6 +276,7 @@ export class ReconciliationController {
    * The body should include the `resolvedBy` public key and an optional note.
    */
   @Post('unmatched/:id/resolve')
+  @RateLimitTier("mutation")
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Manually resolve an unmatched transaction (operator only)' })
   @ApiResponse({ status: 200, description: 'Transaction marked as resolved' })
@@ -213,6 +298,7 @@ export class ReconciliationController {
    * related to any QuickEx payment link and requires no further action.
    */
   @Delete('unmatched/:id')
+  @RateLimitTier("mutation")
   @HttpCode(HttpStatus.OK)
   @ApiOperation({ summary: 'Dismiss an unmatched transaction (operator only)' })
   @ApiResponse({ status: 200, description: 'Transaction dismissed' })

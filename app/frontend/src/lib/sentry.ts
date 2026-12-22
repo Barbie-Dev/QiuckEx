@@ -5,6 +5,7 @@
  */
 
 import { sanitizeTelemetryContext, sanitizeTelemetryError } from "@/lib/errorReporter";
+import { logError } from "@/lib/logger";
 
 export interface CaptureContext {
   componentStack?: string | null;
@@ -33,7 +34,7 @@ export function captureException(error: unknown, context: CaptureContext = {}): 
   try {
     // eslint-disable-next-line @typescript-eslint/no-var-requires
     const Sentry = require("@sentry/nextjs");
-    Sentry.withScope((scope: any) => {
+    Sentry.withScope((scope: { setTag(key: string, value: string): void; setExtra(key: string, value: unknown): void }) => {
       if (payload.route) scope.setTag("route", payload.route);
       if (payload.componentStack) scope.setExtra("componentStack", payload.componentStack);
       if (payload.extra) {
@@ -42,6 +43,6 @@ export function captureException(error: unknown, context: CaptureContext = {}): 
       Sentry.captureException(safeError);
     });
   } catch {
-    console.error("[sentry:captureException]", safeError, payload);
+    logError("[sentry:captureException]", safeError, payload);
   }
 }

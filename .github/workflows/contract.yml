@@ -266,6 +266,7 @@ jobs:
         with:
           toolchain: stable
           targets: wasm32v1-none
+          targets: wasm32-unknown-unknown,wasm32v1-none
 
       - name: Build authoritative quickex release WASM
         run: cargo build -p quickex --target wasm32v1-none --release
@@ -278,3 +279,8 @@ jobs:
             echo "::error::Deprecated standalone escrow.wasm must not be built for release"
             exit 1
           fi
+      - name: Run tests
+        run: cargo test
+
+      - name: Check WASM size
+        run: ./scripts/check-wasm-size.sh

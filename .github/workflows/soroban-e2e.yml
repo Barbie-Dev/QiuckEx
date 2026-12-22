@@ -24,6 +24,9 @@ jobs:
       # is intentionally excluded from release WASM artifacts (see issue #707).
       QUICKEX_CONTRACT_DIR: app/contract/contracts/quickex
       QUICKEX_WASM: quickex.wasm
+      HAS_E2E_WALLET_SECRET: ${{ secrets.E2E_WALLET_SECRET != '' }}
+      HAS_QUICKEX_CONTRACT_ID: ${{ secrets.QUICKEX_CONTRACT_ID != '' }}
+
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -56,6 +59,30 @@ jobs:
           fi
 
       - name: Install Stellar CLI
+          node-version: "20"
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build backend
+        run: pnpm turbo run build --filter=@quickex/backend
+
+      - name: Skip Soroban E2E Flow (missing secrets)
+        if: ${{ env.HAS_E2E_WALLET_SECRET != 'true' || env.HAS_QUICKEX_CONTRACT_ID != 'true' }}
+        run: |
+          echo "Skipping Soroban E2E Flow: missing E2E_WALLET_SECRET or QUICKEX_CONTRACT_ID."
+
+      - name: Run Soroban E2E Flow
+        if: ${{ env.HAS_E2E_WALLET_SECRET == 'true' && env.HAS_QUICKEX_CONTRACT_ID == 'true' }}
+        env:
+          APP_ENV: staging
+          STELLAR_NETWORK: testnet
+          NEXT_PUBLIC_STELLAR_NETWORK: testnet
+          E2E_WALLET_SECRET: ${{ secrets.E2E_WALLET_SECRET }}
+          QUICKEX_CONTRACT_ID: ${{ secrets.QUICKEX_CONTRACT_ID }}
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+        timeout-minutes: 15
         run: |
           cargo install --locked stellar-cli --features opt
 

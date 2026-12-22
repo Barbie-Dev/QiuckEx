@@ -41,20 +41,35 @@ pub enum EntryPoint {
     ExtendEscrowTtl = 15,
     ExtendEscrowExpiry = 16,
     BumpInstanceTtl = 17,
+    WithdrawFees = 16,
+    /// `QuickexContract::batch_create` — batched counterpart of `Deposit`.
+    BatchCreate = 17,
+    /// `QuickexContract::batch_release` — batched counterpart of `Withdraw`.
+    BatchRelease = 18,
+    /// `QuickexContract::batch_refund` — batched counterpart of `Refund`.
+    BatchRefund = 19,
 }
 
 impl EntryPoint {
     /// Granular pause flag associated with this entry point, if any.
+    ///
+    /// Each batch entry point deliberately reuses the flag of the single-item
+    /// flow it mirrors, so a granular pause can never be side-stepped by
+    /// submitting the same work as a batch.
     pub fn pause_flag(self) -> Option<PauseFlag> {
         match self {
             EntryPoint::Deposit
             | EntryPoint::DepositPartial
             | EntryPoint::PartialPayment
-            | EntryPoint::StealthDeposit => Some(PauseFlag::Deposit),
+            | EntryPoint::StealthDeposit
+            | EntryPoint::BatchCreate => Some(PauseFlag::Deposit),
             EntryPoint::DepositWithCommitment => Some(PauseFlag::DepositWithCommitment),
-            EntryPoint::Withdraw | EntryPoint::StealthWithdraw => Some(PauseFlag::Withdrawal),
-            EntryPoint::Refund => Some(PauseFlag::Refund),
+            EntryPoint::Withdraw | EntryPoint::StealthWithdraw | EntryPoint::BatchRelease => {
+                Some(PauseFlag::Withdrawal)
+            }
+            EntryPoint::Refund | EntryPoint::BatchRefund => Some(PauseFlag::Refund),
             EntryPoint::SetPrivacy => Some(PauseFlag::SetPrivacy),
+            EntryPoint::WithdrawFees => Some(PauseFlag::FeeWithdrawal),
             EntryPoint::Dispute
             | EntryPoint::ResolveDispute
             | EntryPoint::VoteForDispute
@@ -67,6 +82,10 @@ impl EntryPoint {
     }
 
     /// Whether this entry point is on the emergency-mode allowlist.
+    ///
+    /// `WithdrawFees` is deliberately excluded: it moves protocol revenue,
+    /// not user funds, so it should stay blocked during an emergency freeze
+    /// like other non-fund-recovery admin actions.
     pub fn is_emergency_safe(self) -> bool {
         matches!(
             self,
@@ -77,6 +96,8 @@ impl EntryPoint {
                 | EntryPoint::ExtendEscrowTtl
                 | EntryPoint::ExtendEscrowExpiry
                 | EntryPoint::BumpInstanceTtl
+                | EntryPoint::BatchRelease
+                | EntryPoint::BatchRefund
         )
     }
 }

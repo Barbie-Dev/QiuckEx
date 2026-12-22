@@ -1,3 +1,7 @@
+// OpenTelemetry MUST be imported before everything else so it can patch
+// http/express/undici before those modules are required elsewhere.
+import "./tracing/tracing";
+
 // Sentry instrumentation MUST be imported before everything else
 import "./sentry/instrument";
 
@@ -21,6 +25,10 @@ import { resolveNetworkSnapshot } from "./config/network.config";
 import { GlobalHttpExceptionFilter } from "./common/filters/global-http-exception.filter";
 import { mapValidationErrors } from "./common/utils/validation-error.mapper";
 import { SentryExceptionFilter, SentryService } from "./sentry";
+import {
+  beginDrain,
+  getShutdownDrainTimeoutMs,
+} from "./common/shutdown/shutdown-state";
 import { MetricsService } from "./metrics/metrics.service";
 import { OpenApiDocumentHolder } from "./common/swagger/openapi-document.holder";
 import { 
@@ -77,9 +85,22 @@ async function bootstrap() {
 
   const app = await NestFactory.create(AppModule, {
     logger: WinstonModule.createLogger(winstonConfig),
+    rawBody: true, // Required for GitHub webhook HMAC signature verification
   });
 
   const configService = app.get(AppConfigService);
+
+  // Flip readiness and stop background work as soon as SIGTERM arrives. This
+  // listener is registered before enableShutdownHooks() so it runs first.
+  // The forced-exit deadline caps how long draining may take.
+  process.on("SIGTERM", () => {
+    beginDrain();
+    setTimeout(() => {
+      logger.warn("Shutdown drain timeout reached; forcing exit");
+      process.exit(0);
+    }, getShutdownDrainTimeoutMs()).unref();
+  });
+  app.enableShutdownHooks();
 
   // Validate critical configuration at startup
   validateCriticalConfig(configService, logger);

@@ -10,30 +10,13 @@ export interface BootstrapResponse {
   unreadCount: number;
   featureFlags: Record<string, boolean>;
   accountContext: AccountContext | null;
-  degraded?: boolean;
-}
-
-export interface FetchBootstrapOptions {
-  allowDegraded?: boolean;
-  currentEnvironmentId?: string;
-}
-
-export interface BootstrapTelemetry {
-  status: "success" | "degraded" | "failure";
-  durationMs: number;
-  authenticated: boolean;
-  statusCode?: number;
-  errorMessage?: string;
-}
-
-/**
- * Structured logger for session bootstrap observability without leaking secrets.
- */
-export function recordBootstrapTelemetry(metric: BootstrapTelemetry): void {
-  // Production observability telemetry
-  if (__DEV__) {
-    console.log("[SessionBootstrap]", JSON.stringify(metric));
-  }
+  /**
+   * Runtime-configured whitelist of assets the backend can swap FROM.
+   * Sourced from the backend so it stays in sync without an app release.
+   * May be absent on older backends, in which case the client falls back
+   * to a conservative built-in default (see services/swappable-assets).
+   */
+  swappableAssets?: string[];
 }
 
 /**

@@ -17,6 +17,9 @@ soroban-sdk = "29"
 [dev-dependencies]
 soroban-sdk = { version = "29", features = ["testutils"] }
 proptest = { version = "1.5.0", default-features = false, features = ["std"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+reference_hook = { path = "../reference_hook" }
 
 [profile.release]
 opt-level = "z"

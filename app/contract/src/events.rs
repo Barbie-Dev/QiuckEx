@@ -28,6 +28,7 @@ pub const ESCROW_CREATED: &str = "escrow_created";
 pub const ESCROW_RELEASED: &str = "escrow_released";
 pub const ESCROW_REFUNDED: &str = "escrow_refunded";
 pub const ESCROW_EXPIRED: &str = "escrow_expired";
+pub const DISPUTE_TIMED_OUT: &str = "dispute_timed_out";
 pub const CONTRACT_PAUSED: &str = "contract_paused";
 pub const CONTRACT_UPGRADED: &str = "contract_upgraded";
 
@@ -58,6 +59,30 @@ pub fn escrow_refunded(env: &Env, escrow_id: u64, actor: &Address) {
 /// Emitted when an escrow expires without being released or refunded.
 pub fn escrow_expired(env: &Env, escrow_id: u64, actor: &Address) {
     emit(env, ESCROW_EXPIRED, escrow_id, actor, env.ledger().sequence());
+}
+
+/// Emitted when a disputed escrow times out and is settled via the fallback
+/// refund path. The payload carries the escrow ID, the depositor receiving the
+/// refund, the refunded amount, and the elapsed duration (in seconds) since
+/// the dispute was opened.
+pub fn publish_dispute_timed_out(
+    env: &Env,
+    escrow_id: u64,
+    depositor: &Address,
+    refunded_amount: i128,
+    elapsed_secs: u64,
+) {
+    let topics = (Symbol::new(env, DISPUTE_TIMED_OUT),);
+    env.events().publish(
+        topics,
+        (
+            escrow_id,
+            depositor.clone(),
+            refunded_amount,
+            elapsed_secs,
+            env.ledger().sequence(),
+        ),
+    );
 }
 
 /// Emitted when the contract is paused by an admin.
@@ -113,6 +138,22 @@ mod tests {
         let actor = Address::generate(&env);
         escrow_expired(&env, 4, &actor);
         assert_event(&env, ESCROW_EXPIRED, 4, &actor);
+    }
+
+    #[test]
+    fn emits_dispute_timed_out() {
+        let env = Env::default();
+        let depositor = Address::generate(&env);
+        publish_dispute_timed_out(&env, 5, &depositor, 1_000, 86_400);
+
+        let expected = Symbol::new(&env, DISPUTE_TIMED_OUT);
+        let events = env.events().all();
+        let last = events.last().expect("expected an event to be emitted");
+        assert_eq!(last.0, expected);
+        assert_eq!(
+            last.1,
+            (5u64, depositor.clone(), 1_000i128, 86_400u64, env.ledger().sequence())
+        );
     }
 
     #[test]
