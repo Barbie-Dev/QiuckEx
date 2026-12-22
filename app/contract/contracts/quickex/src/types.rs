@@ -96,12 +96,25 @@ pub struct EscrowEntry {
     /// A value of `0` means the escrow never expires (no timeout).
     pub expires_at: u64,
     /// Optional single arbiter address for dispute resolution (legacy).
+    ///
+    /// `None` for an escrow created by `deposit_multi_sig`, which names its
+    /// arbiters in `arbiters` instead.
     pub arbiter: Option<Address>,
-    /// Array of arbiter addresses for multi-sig dispute resolution.
+    /// Ordered set of arbiter addresses for multi-sig dispute resolution.
+    ///
+    /// Populated only by [`crate::escrow::deposit_multi_sig`], which rejects an
+    /// empty set, more than [`crate::dispute_quorum::MAX_ARBITERS`] entries, and
+    /// duplicate addresses. Empty means single-arbiter mode.
     pub arbiters: Vec<Address>,
     /// Threshold: number of arbiter votes required to resolve a dispute (M-of-N).
     /// A value of 0 means single-arbiter mode (uses `arbiter` field).
-    /// A value > 0 means multi-sig mode (uses `arbiters` array).
+    /// A value > 0 means multi-sig mode (uses `arbiters` array) and is bounded
+    /// to `1..=arbiters.len()` at deposit time.
+    ///
+    /// Note that the *effective* quorum is the per-dispute snapshot frozen
+    /// from [`crate::dispute_quorum::DisputeQuorumConfig`] when the dispute
+    /// opens, clamped to `arbiters.len()`; this field is the depositor's
+    /// M-of-N declaration and the mode switch the dispute entrypoints gate on.
     pub arbiter_threshold: u32,
     /// Optional memo attached to the escrow (max 1024 bytes).
     pub memo: Option<String>,
@@ -113,20 +126,24 @@ pub struct EscrowEntry {
 ///
 /// Returned by [`QuickexContract::get_escrow_details`] instead of the raw
 /// [`EscrowEntry`]. Sensitive fields (`amount_due`, `amount_paid`, `owner`) are set to `None`
-/// when the escrow owner has privacy enabled and the caller is not the owner.
+/// when the escrow owner has privacy enabled and the caller is neither the owner nor an
+/// assigned arbiter. This includes members of a multi-sig escrow's `arbiters` set.
+/// The `arbiter` field remains `None` for multi-sig escrows because they have no single arbiter.
 ///
 /// ## Field visibility
 ///
-/// | Field        | Privacy off | Privacy on + caller is owner | Privacy on + caller is stranger |
-/// |--------------|-------------|------------------------------|---------------------------------|
-/// | `token`      | ✓           | ✓                            | ✓                               |
-/// | `status`     | ✓           | ✓                            | ✓                               |
-/// | `created_at` | ✓           | ✓                            | ✓                               |
-/// | `expires_at` | ✓           | ✓                            | ✓                               |
-/// | `amount_due` | ✓           | ✓                            | `None`                          |
-/// | `amount_paid`| ✓           | ✓                            | `None`                          |
-/// | `owner`      | ✓           | ✓                            | `None`                          |
-/// | `memo`       | ✓           | ✓                            | `None`                          |
+/// | Field         | Privacy off | Privacy on + owner | Privacy on + assigned arbiter | Privacy on + stranger |
+/// |---------------|-------------|--------------------|-------------------------------|-----------------------|
+/// | `token`       | ✓           | ✓                  | ✓                             | ✓                     |
+/// | `status`      | ✓           | ✓                  | ✓                             | ✓                     |
+/// | `created_at`  | ✓           | ✓                  | ✓                             | ✓                     |
+/// | `expires_at`  | ✓           | ✓                  | ✓                             | ✓                     |
+/// | `amount_due`  | ✓           | ✓                  | ✓                             | `None`                |
+/// | `amount_paid` | ✓           | ✓                  | ✓                             | `None`                |
+/// | `owner`       | ✓           | ✓                  | ✓                             | `None`                |
+///
+/// An assigned arbiter can be the legacy single arbiter or any member of a multi-sig
+/// arbiter set. The `arbiter` field itself represents only the legacy single-arbiter value.
 #[contracttype]
 #[derive(Clone)]
 pub struct PrivacyAwareEscrowView {
@@ -182,9 +199,9 @@ pub struct StealthDepositParams {
     pub amount_paid: i128,
     /// Sender's ephemeral public key (32 bytes).
     pub eph_pub: BytesN<32>,
-    /// Recipient's spend public key (32 bytes).
+    /// Recipient spend-key bytes (32 bytes); public and not curve-validated.
     pub spend_pub: BytesN<32>,
-    /// Pre-computed one-time stealth address (32 bytes).
+    /// Pre-computed 32-byte stealth escrow identifier (not a Stellar address).
     pub stealth_address: BytesN<32>,
     /// Seconds until expiry; 0 = no expiry.
     pub timeout_secs: u64,
@@ -209,8 +226,8 @@ pub struct StealthEscrowEntry {
     pub amount_due: i128,
     /// Amount already paid towards the escrow.
     pub amount_paid: i128,
-    /// Sender's ephemeral public key (32 bytes). Stored so the recipient can
-    /// scan events and re-derive the shared secret off-chain.
+    /// Sender's ephemeral public-key bytes (32 bytes), stored for the escrow.
+    /// The current hash construction uses public inputs and is not a DH secret.
     pub eph_pub: BytesN<32>,
     /// Current lifecycle status.
     pub status: EscrowStatus,
@@ -304,6 +321,26 @@ pub struct CachedOraclePrice {
     pub recorded_at: u64,
 }
 
+/// Multi-source oracle aggregation configuration (SC-W8-06 / Issue #867).
+///
+/// Controls how [`crate::oracle::fetch_aggregated_price`] combines the
+/// registered oracle sources' individually-cached prices into a single
+/// trusted price: fresh sources (per the existing staleness guard) are
+/// combined via median, sources deviating beyond `max_deviation_bps` from
+/// that median are excluded, and the result fails closed with
+/// `OracleInsufficientSources` if fewer than `min_sources` remain.
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OracleAggregationConfig {
+    /// Minimum number of fresh, non-outlier sources required for a valid
+    /// aggregated price. Must be at least 1.
+    pub min_sources: u32,
+    /// Maximum allowed deviation from the median, in basis points
+    /// (10_000 = 100%). A source priced further from the median than this
+    /// is excluded from the final price.
+    pub max_deviation_bps: u32,
+}
+
 /// Deployment metadata returned by [`crate::QuickexContract::get_deployment_metadata`].
 ///
 /// Clients and indexers can call this view to validate compatibility without
@@ -346,6 +383,31 @@ pub enum HookEventKind {
     Create = 1,
     Settle = 2,
     Refund = 3,
+}
+
+/// Canonical hook invocation failure/skip reason codes (SC-W7-05).
+///
+/// Emitted on [`crate::events::HookInvocationFailedEvent`] and
+/// [`crate::events::HookInvocationSkippedEvent`]. Stable across releases —
+/// never renumber or remove an existing variant, only append new ones.
+/// Off-chain indexers and dashboards key on these numeric values, so a
+/// reorder would silently reclassify past events.
+#[contracttype]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub enum HookFailureReason {
+    /// The hook contract's `on_escrow_event` call aborted — it panicked,
+    /// trapped, or exceeded a resource limit. Corresponds to
+    /// `InvokeError::Abort` (or an `InvokeError::Contract` code that never
+    /// reached a decodable contract error) from `try_invoke_contract`.
+    InvocationAborted = 1,
+    /// The hook contract ran to completion but returned an explicit
+    /// contract error instead of succeeding.
+    ContractError = 2,
+    /// The hook was not invoked at all because `invoke_hooks` was entered
+    /// while the reentrancy guard was already held. Every hook registered
+    /// for this event was skipped, not just one.
+    ReentrancyGuardActive = 3,
 }
 
 /// Privileged roles for contract governance and operations.
@@ -422,67 +484,19 @@ pub enum PauseReason {
     OperatorIntervention = 5,
 }
 
-/// Escrow extension record for TTL renewal (Issue #113).
-#[contracttype]
-#[derive(Clone)]
-pub struct EscrowExtension {
-    /// Commitment hash of the escrow being extended.
-    pub commitment: BytesN<32>,
-    /// Number of times this escrow has been extended.
-    pub extension_count: u32,
-    /// Timestamp of the last extension.
-    pub last_extended_at: u64,
-    /// New expires_at value after this extension.
-    pub new_expires_at: u64,
-}
-
-/// Dispute evidence record (Issue #115).
-#[contracttype]
-#[derive(Clone)]
-pub struct DisputeEvidence {
-    /// Commitment hash of the disputed escrow.
-    pub commitment: BytesN<32>,
-    /// Hash of the evidence data (typically SHA256).
-    pub evidence_hash: BytesN<32>,
-    /// Address of the party submitting evidence.
-    pub submitted_by: Address,
-    /// Timestamp when evidence was submitted.
-    pub submitted_at: u64,
-}
-
-/// Lifecycle status of a privacy key rotation.
+/// A pending, timelocked admin transfer.
 ///
-/// Tracks the state of a key rotation request from initiation through
-/// completion or cancellation.
+/// Stored under [`DataKey::PendingAdminProposal`](crate::storage::DataKey::PendingAdminProposal)
+/// (singleton) while a proposal is outstanding. Cleared on accept or cancel.
 #[contracttype]
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum KeyRotationStatus {
-    /// Rotation has been requested but not yet finalized.
-    Pending,
-    /// Rotation completed and the new key is active.
-    Completed,
-    /// Rotation was canceled before completion.
-    Canceled,
-}
-
-/// Persisted record of a privacy key rotation.
-///
-/// Stored by the privacy module so rotation state can be queried and audited
-/// on-chain. The record binds the owner, the previous and new key material,
-/// and the timestamps at which the rotation was requested and finalized.
-#[contracttype]
-#[derive(Clone)]
-pub struct KeyRotationRecord {
-    /// Owner whose privacy key is being rotated.
-    pub owner: Address,
-    /// Previous public key (32 bytes) being replaced.
-    pub old_key: BytesN<32>,
-    /// New public key (32 bytes) that becomes active on completion.
-    pub new_key: BytesN<32>,
-    /// Current status of the rotation.
-    pub status: KeyRotationStatus,
-    /// Ledger timestamp when the rotation was requested.
-    pub requested_at: u64,
-    /// Ledger timestamp when the rotation was completed; `0` while pending.
-    pub completed_at: u64,
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PendingAdminProposal {
+    /// Address proposed to become the new admin.
+    pub proposed_admin: Address,
+    /// Admin address that created the proposal (informational only — any
+    /// current admin, not just this address, may cancel the proposal via
+    /// `cancel_admin_transfer`).
+    pub proposed_by: Address,
+    /// Ledger timestamp at which `accept_admin_transfer` becomes callable.
+    pub eligible_at: u64,
 }

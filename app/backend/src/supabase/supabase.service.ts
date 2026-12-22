@@ -1,7 +1,9 @@
+import type { KeyRotationRecord } from "../usernames/key-rotation.types";
 import { Injectable, Logger } from "@nestjs/common";
 import { createClient, SupabaseClient } from "@supabase/supabase-js";
 
 import { AppConfigService } from "../config";
+import { createTracedFetch } from "../tracing/traced-fetch";
 import {
   CORRELATION_ID_HEADER,
   getCurrentCorrelationId,
@@ -49,6 +51,30 @@ export interface FeaturedProfileResult extends SearchProfileResult {
   featured_rank: number | null;
 }
 
+/**
+ * The editable presentation fields behind `GET`/`PUT /profile`.
+ *
+ * Mirrors `ProfileCustomization` in `src/usernames/usernames.repository.ts`;
+ * kept local to match how every other usernames type is duplicated in this
+ * file (see `SearchProfileResult`).
+ */
+export interface ProfileCustomization {
+  primary_color: string | null;
+  avatar_url: string | null;
+  bio: string | null;
+  twitter_handle: string | null;
+  discord_handle: string | null;
+  github_handle: string | null;
+}
+
+export interface ProfileResult extends ProfileCustomization {
+  id: string;
+  username: string;
+  public_key: string;
+  created_at: string;
+  is_public: boolean;
+}
+
 export interface MarketplaceListing {
   id: string;
   username: string;
@@ -60,6 +86,7 @@ export interface MarketplaceListing {
   sold_at: string | null;
   buyer_public_key: string | null;
   final_price: number | null;
+  payment_tx_hash?: string | null;
 }
 
 export interface MarketplaceBid {
@@ -68,8 +95,17 @@ export interface MarketplaceBid {
   bidder_public_key: string;
   bid_amount: number;
   status: "pending" | "accepted" | "rejected" | "cancelled";
+  payment_tx_hash?: string | null;
+  payment_verified_at?: string | null;
   created_at: string;
   updated_at: string;
+}
+
+export interface VerifiedMarketplacePayment {
+  paymentTxHash: string;
+  verifiedAmount: number;
+  verifiedPayer: string;
+  verifiedRecipient: string;
 }
 
 export interface VerifiedAssetDbRecord {
@@ -110,7 +146,10 @@ export class SupabaseService {
         persistSession: false,
       },
       global: {
-        fetch: this.correlatingFetch.bind(this),
+        // Instruments every PostgREST/RPC call this client makes with a
+        // db.* span, so all ~30 query methods below get tracing for free
+        // instead of each being wrapped individually.
+        fetch: createTracedFetch("db.supabase"),
       },
     });
 
@@ -179,6 +218,26 @@ export class SupabaseService {
     if (error) this.handleError(error);
   }
 
+  /**
+   * Atomically claim a username and record the `username.claimed` domain event
+   * in the outbox, so the event is durable before it is dispatched. See the
+   * `claim_username_with_outbox` Postgres function.
+   */
+  async claimUsernameWithOutbox(
+    username: string,
+    publicKey: string,
+    eventId: string,
+    payload: Record<string, unknown>,
+  ): Promise<void> {
+    const { error } = await this.client.rpc("claim_username_with_outbox", {
+      p_username: username,
+      p_public_key: publicKey,
+      p_event_id: eventId,
+      p_payload: payload,
+    });
+    if (error) this.handleError(error);
+  }
+
   async countUsernamesByPublicKey(publicKey: string): Promise<number> {
     const { count, error } = await this.client
       .from("usernames")
@@ -214,7 +273,11 @@ export class SupabaseService {
     username: string,
     expectedVersion: number,
     profile: Omit<EditableProfileRecord, "username" | "public_key" | "profile_version">,
-  ): Promise<{ status: "updated"; profile: EditableProfileRecord } | { status: "conflict" | "not_found" }> {
+  ): Promise<
+    | { status: "updated"; profile: EditableProfileRecord }
+    | { status: "conflict"; currentVersion: number }
+    | { status: "not_found" }
+  > {
     const { data, error } = await this.client
       .from("usernames")
       .update({ ...profile, profile_version: expectedVersion + 1 })
@@ -229,14 +292,83 @@ export class SupabaseService {
       return { status: "updated", profile: data as EditableProfileRecord };
     }
 
+    // The conditional update matched no row. Re-read the authoritative version
+    // so the client can reconcile; a missing row means the caller does not own it.
     const { data: current, error: lookupError } = await this.client
       .from("usernames")
-      .select("username")
+      .select("username, profile_version")
       .eq("username", username)
       .eq("public_key", publicKey)
       .maybeSingle();
     if (lookupError) this.handleError(lookupError);
-    return current ? { status: "conflict" } : { status: "not_found" };
+    return current
+      ? { status: "conflict", currentVersion: (current as { profile_version: number }).profile_version }
+      : { status: "not_found" };
+  }
+
+  async getKeyRotation(username: string): Promise<KeyRotationRecord | null> {
+    const { data, error } = await this.client
+      .from("username_key_rotations")
+      .select("username, old_public_key, new_public_key, status, announced_at, effective_at, grace_ends_at, activated_at, revoked_at, nonce")
+      .eq("username", username)
+      .order("announced_at", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    if (error) this.handleError(error);
+    if (!data) return null;
+
+    const row = data as Record<string, string | null>;
+    return {
+      username: row.username as string,
+      publicKey: row.old_public_key as string,
+      newPublicKey: row.new_public_key as string,
+      status: row.status as KeyRotationRecord["status"],
+      announcedAt: row.announced_at as string,
+      effectiveAt: row.effective_at as string,
+      graceEndsAt: row.grace_ends_at,
+      activatedAt: row.activated_at,
+      revokedAt: row.revoked_at,
+      nonce: row.nonce as string,
+    };
+  }
+
+  /** True when this nonce was already used to announce a rotation for the username. */
+  async hasKeyRotationNonce(username: string, nonce: string): Promise<boolean> {
+    const { data, error } = await this.client
+      .from("username_key_rotations")
+      .select("id")
+      .eq("username", username)
+      .eq("nonce", nonce)
+      .limit(1)
+      .maybeSingle();
+    if (error) this.handleError(error);
+    return data !== null;
+  }
+
+  /**
+   * Insert or update the rotation row for an announcement. The row is keyed by
+   * (username, nonce), so later status changes update the same announcement.
+   */
+  async upsertKeyRotation(record: KeyRotationRecord): Promise<void> {
+    const { error } = await this.client
+      .from("username_key_rotations")
+      .upsert(
+        {
+          username: record.username,
+          old_public_key: record.publicKey,
+          new_public_key: record.newPublicKey,
+          status: record.status,
+          announced_at: record.announcedAt,
+          effective_at: record.effectiveAt,
+          grace_ends_at: record.graceEndsAt,
+          activated_at: record.activatedAt,
+          revoked_at: record.revokedAt,
+          nonce: record.nonce,
+          idempotency_key: `${record.username}:${record.nonce}`,
+        },
+        { onConflict: "username,nonce" },
+      );
+    if (error) this.handleError(error);
   }
 
   async getUsername(username: string): Promise<SearchProfileResult | null> {
@@ -750,6 +882,28 @@ export class SupabaseService {
   }
 
   /**
+   * Fetch the full profile row (including presentation fields) for a public
+   * profile. The `is_public = true` filter is baked into the query, so there is
+   * no TOCTOU window between a visibility check and the data fetch.
+   */
+  async getPublicProfileForDisplay(
+    username: string,
+  ): Promise<ProfileResult | null> {
+    const { data, error } = await this.client
+      .from("usernames")
+      .select(
+        "id, username, public_key, created_at, is_public, primary_color, avatar_url, bio, twitter_handle, discord_handle, github_handle",
+      )
+      .eq("username", username)
+      .eq("is_public", true)
+      .maybeSingle();
+
+    if (error) this.handleError(error);
+
+    return (data as ProfileResult) ?? null;
+  }
+
+  /**
    * Toggle public profile visibility
    */
   async togglePublicProfile(
@@ -765,6 +919,60 @@ export class SupabaseService {
       .eq("username", username);
 
     if (error) this.handleError(error);
+  }
+
+  /**
+   * Load a profile with its presentation fields, ignoring visibility.
+   *
+   * Used by `GET /profile`, which the owner calls on their own profile even
+   * while `is_public` is false, so the settings page can show current values
+   * for a private profile. Ownership is verified by the caller.
+   */
+  async getProfileForOwner(username: string): Promise<ProfileResult | null> {
+    const { data, error } = await this.client
+      .from("usernames")
+      .select(
+        "id, username, public_key, created_at, is_public, primary_color, avatar_url, bio, twitter_handle, discord_handle, github_handle",
+      )
+      .eq("username", username)
+      .maybeSingle();
+
+    if (error) this.handleError(error);
+
+    return (data as ProfileResult) ?? null;
+  }
+
+  /**
+   * Persist the presentation fields for a profile row and return the new state.
+   *
+   * Returning the row rather than void lets the controller echo exactly what was
+   * persisted, so the client does not have to guess how the database normalized
+   * the values.
+   */
+  async updateProfileCustomization(
+    username: string,
+    customization: ProfileCustomization,
+  ): Promise<ProfileResult | null> {
+    const { data, error } = await this.client
+      .from("usernames")
+      .update({
+        primary_color: customization.primary_color,
+        avatar_url: customization.avatar_url,
+        bio: customization.bio,
+        twitter_handle: customization.twitter_handle,
+        discord_handle: customization.discord_handle,
+        github_handle: customization.github_handle,
+        last_active_at: new Date().toISOString(),
+      })
+      .eq("username", username)
+      .select(
+        "id, username, public_key, created_at, is_public, primary_color, avatar_url, bio, twitter_handle, discord_handle, github_handle",
+      )
+      .maybeSingle();
+
+    if (error) this.handleError(error);
+
+    return (data as ProfileResult) ?? null;
   }
 
   async createListing(
@@ -844,26 +1052,52 @@ export class SupabaseService {
     };
   }
 
-  async getActiveListings(
-    limit: number,
-    cursor: string | null,
-  ): Promise<{ listings: MarketplaceListing[]; next_cursor: string | null; has_more: boolean; total: number }> {
-    const effectiveLimit = Math.min(100, Math.max(1, limit));
+  /**
+   * Query active listings with sort, price range, and username filters,
+   * using cursor-based pagination.
+   *
+   * The cursor filter mirrors the pattern used by `getActiveListings`
+   * above rather than the generic `applyCursorFilter` util: it fetches
+   * `limit + 1` rows ordered by (sortColumn, id) and decodes an opaque
+   * `{ pk, id }` cursor where `pk` is the value of whatever column is
+   * currently being sorted on.
+   */
+  async queryActiveListings(options: {
+    limit: number;
+    cursor: string | null;
+    sortColumn: 'created_at' | 'asking_price';
+    ascending: boolean;
+    minPrice?: number;
+    maxPrice?: number;
+    username?: string;
+  }): Promise<{ listings: MarketplaceListing[]; next_cursor: string | null; has_more: boolean; total: number }> {
+    const effectiveLimit = Math.min(100, Math.max(1, options.limit));
+    const { sortColumn, ascending } = options;
 
     let query = this.client
       .from('username_marketplace')
       .select('*', { count: 'exact' })
       .eq('status', 'active');
 
-    if (cursor) {
-      // Decode cursor
+    if (options.minPrice !== undefined) {
+      query = query.gte('asking_price', options.minPrice);
+    }
+    if (options.maxPrice !== undefined) {
+      query = query.lte('asking_price', options.maxPrice);
+    }
+    if (options.username) {
+      query = query.ilike('username', `%${options.username.trim().toLowerCase()}%`);
+    }
+
+    if (options.cursor) {
       try {
-        const json = Buffer.from(cursor, 'base64url').toString('utf-8');
+        const json = Buffer.from(options.cursor, 'base64url').toString('utf-8');
         const parsed = JSON.parse(json);
         if (typeof parsed.pk === 'string' && typeof parsed.id === 'string') {
-          query = query
-            .lt('created_at', parsed.pk)
-            .or(`created_at.eq.${parsed.pk},id.lt.${parsed.id}`);
+          const cmpOp = ascending ? 'gt' : 'lt';
+          query = query[cmpOp](sortColumn, parsed.pk).or(
+            `${sortColumn}.eq.${parsed.pk},id.${cmpOp}.${parsed.id}`,
+          );
         }
       } catch {
         // invalid cursor – start from beginning
@@ -871,8 +1105,8 @@ export class SupabaseService {
     }
 
     query = query
-      .order('created_at', { ascending: false })
-      .order('id', { ascending: false })
+      .order(sortColumn, { ascending })
+      .order('id', { ascending })
       .limit(effectiveLimit + 1);
 
     const { data, error, count } = await query;
@@ -884,9 +1118,9 @@ export class SupabaseService {
 
     let nextCursor: string | null = null;
     if (hasMore && listings.length > 0) {
-      const last = listings[listings.length - 1];
+      const last = listings[listings.length - 1] as unknown as Record<string, unknown>;
       nextCursor = Buffer.from(
-        JSON.stringify({ pk: last.created_at, id: last.id }),
+        JSON.stringify({ pk: String(last[sortColumn]), id: String(last['id']) }),
         'utf-8',
       ).toString('base64url');
     }
@@ -897,6 +1131,22 @@ export class SupabaseService {
       has_more: hasMore,
       total: count ?? 0,
     };
+  }
+
+  /**
+   * Batch-fetch bids for a set of listing ids, used to attach bid summary
+   * data to a page of listings without an N+1 query per listing.
+   */
+  async getBidsForListingIds(listingIds: string[]): Promise<MarketplaceBid[]> {
+    if (listingIds.length === 0) {
+      return [];
+    }
+    const { data, error } = await this.client
+      .from('username_bids')
+      .select('*')
+      .in('listing_id', listingIds);
+    if (error) this.handleError(error);
+    return (data ?? []) as MarketplaceBid[];
   }
 
   async getBidsByListingIdPaginated(
@@ -1022,15 +1272,72 @@ export class SupabaseService {
     return data as MarketplaceBid | null;
   }
 
+  async isMarketplacePaymentTxUsed(
+    txHash: string,
+    excludeBidId?: string,
+  ): Promise<boolean> {
+    const normalized = txHash.trim().toLowerCase();
+    let query = this.client
+      .from("username_bids")
+      .select("id")
+      .eq("payment_tx_hash", normalized)
+      .eq("status", "accepted")
+      .limit(1);
+
+    if (excludeBidId) {
+      query = query.neq("id", excludeBidId);
+    }
+
+    const { data, error } = await query.maybeSingle();
+    if (error) this.handleError(error);
+    if (data) return true;
+
+    const { data: soldListing, error: listingError } = await this.client
+      .from("username_marketplace")
+      .select("id")
+      .eq("payment_tx_hash", normalized)
+      .eq("status", "sold")
+      .limit(1)
+      .maybeSingle();
+    if (listingError) this.handleError(listingError);
+    return Boolean(soldListing);
+  }
+
   async acceptBid(
     listingId: string,
     bidId: string,
     sellerPublicKey: string,
+    payment: VerifiedMarketplacePayment,
   ): Promise<void> {
+    if (
+      !payment?.paymentTxHash ||
+      !/^[0-9a-f]{64}$/i.test(payment.paymentTxHash.trim())
+    ) {
+      throw new Error(
+        "PAYMENT_REQUIRED: A valid 64-character Stellar transaction hash is required to accept a bid",
+      );
+    }
+    if (
+      payment.verifiedAmount === undefined ||
+      payment.verifiedAmount === null ||
+      !Number.isFinite(payment.verifiedAmount) ||
+      payment.verifiedAmount <= 0 ||
+      !payment.verifiedPayer ||
+      !payment.verifiedRecipient
+    ) {
+      throw new Error(
+        "PAYMENT_NOT_VERIFIED: Verified on-chain payment details are required to accept a bid",
+      );
+    }
+
     const { error } = await this.client.rpc("accept_username_bid", {
       p_listing_id: listingId,
       p_bid_id: bidId,
       p_seller_public_key: sellerPublicKey,
+      p_payment_tx_hash: payment.paymentTxHash.trim().toLowerCase(),
+      p_verified_amount: payment.verifiedAmount,
+      p_verified_payer: payment.verifiedPayer,
+      p_verified_recipient: payment.verifiedRecipient,
     });
     if (error) this.handleError(error);
   }

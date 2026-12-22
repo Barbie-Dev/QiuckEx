@@ -1,4 +1,5 @@
 import { BootstrapConfig, FALLBACK_BOOTSTRAP_CONFIG } from '../config/bootstrap.config';
+import { logWarning } from "@/lib/logger";
 
 export const fetchBootstrapConfig = async (): Promise<BootstrapConfig> => {
   const baseUrl = process.env.VITE_API_BASE_URL || '';
@@ -24,7 +25,7 @@ export const fetchBootstrapConfig = async (): Promise<BootstrapConfig> => {
       backendMetadata: { ...FALLBACK_BOOTSTRAP_CONFIG.backendMetadata, ...data.backendMetadata },
     };
   } catch (error) {
-    console.warn('Failed to load backend bootstrap. Using fallback configuration.', error);
+    logWarning('Failed to load backend bootstrap. Using fallback configuration.', error);
     return FALLBACK_BOOTSTRAP_CONFIG;
   }
 };

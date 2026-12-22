@@ -3,12 +3,16 @@
 //! # State Machine
 //!
 //! ```text
-//! [*] --> Pending  : deposit() / deposit_with_commitment()
+//! [*] --> Pending  : deposit() / deposit_with_commitment() / deposit_multi_sig()
 //! Pending --> Spent    : withdraw(proof)  [current_time < expires_at OR no expiry]
 //! Pending --> Refunded : refund(owner)    [current_time >= expires_at]
 //! Pending --> Disputed : dispute()        [any participant can call]
 //! Disputed --> Spent   : resolve_dispute() [arbiter decides for recipient]
 //! Disputed --> Refunded: resolve_dispute() [arbiter decides for owner]
+//!
+//! Multi-sig escrow (created by deposit_multi_sig, arbiter_threshold > 0):
+//! Disputed --> Spent/Refunded: resolve_dispute_multi_sig()  [fresh votes >= quorum]
+//! Disputed --> Refunded: resolve_dispute_timeout()         [deadline passed, quorum missed]
 //! ```
 //!
 //! # Time-lock Invariants
@@ -40,6 +44,12 @@
 //!   Once status is `Spent` or `Refunded`, no further state transitions are
 //!   permitted. All entry points check this before any other logic.
 //!
+//! **INV-6 (Multi-sig is quorum-only):**
+//!   An escrow with `arbiter_threshold > 0` can only leave `Disputed` through
+//!   `resolve_dispute_multi_sig` or `resolve_dispute_timeout`. `resolve_dispute`
+//!   refuses it even for a caller holding the global `Arbiter` role, so no
+//!   single address can settle a dispute the depositor required a quorum for.
+//!
 //! ## Asset Type Handling
 //!
 //! This module supports both Native XLM and Stellar Asset Contract (SAC) tokens:
@@ -57,20 +67,42 @@
 //! - `refund` fails with [`EscrowNotExpired`] if `expires_at == 0` or `now < expires_at`.
 //! - Both fail with [`AlreadySpent`] if status is not `Pending`.
 //! - `refund` fails with [`InvalidOwner`] if caller ≠ `entry.owner`.
-//! - `dispute` requires an assigned arbiter and `Pending` status.
-//! - `resolve_dispute` can only be called by the assigned arbiter.
+//! - `dispute` requires an assigned arbitration authority: a single `arbiter`,
+//!   or a non-empty `arbiters` set in multi-sig mode (`arbiter_threshold > 0`).
+//! - `resolve_dispute` can only be called by the assigned arbiter, and never
+//!   for a multi-sig escrow (INV-6).
+//!
+//! # Arbiter fee on dispute resolution
+//!
+//! A dispute resolved *for the recipient* pays a fee, and when the escrow's
+//! token has a per-asset `arbiter_bps > 0` config, part of that fee is owed to
+//! the arbiters. Resolving *for the owner* is a refund and always charges no
+//! fee, on both the single- and multi-sig paths (as does
+//! `resolve_dispute_timeout`, which only ever resolves for the owner).
+//!
+//! Who is owed differs only because the two resolution paths have different
+//! authority models:
+//!
+//! | Path | Authority model | Arbiter fee recipient |
+//! |------|-----------------|-----------------------|
+//! | [`resolve_dispute`] | Arbiter-gated; caller is necessarily the authorized arbiter | The calling arbiter, whole share |
+//! | [`resolve_dispute_multi_sig`] | Permissionless; any address may submit once quorum is met | The arbiters whose fresh votes decided the outcome, split equally |
+//!
+//! In both cases the rule is the same: the fee goes to the arbiters that
+//! decided the case. It cannot be the submitting caller in the multi-sig case —
+//! there is no arbiter behind that address, so paying it would let anyone
+//! front-run a resolution to collect the fee.
 
 use soroban_sdk::{token, Address, Bytes, BytesN, Env, Vec};
 
 use crate::{
-    admin, commitment,
+    admin, commitment, dispute_quorum,
     errors::QuickexError,
     escrow_id, events, fee_router, hook,
     nonce::{self, ActionType},
     storage::{
-        count_dispute_votes, extend_escrow_storage_ttl, get_dispute_vote, get_escrow,
-        get_escrow_id_mapping, has_dispute_vote, has_escrow, put_dispute_vote, put_escrow,
-        put_escrow_id_mapping, remove_escrow,
+        count_dispute_votes, get_dispute_vote, get_escrow, get_escrow_id_mapping, has_dispute_vote,
+        has_escrow, put_dispute_vote, put_escrow, put_escrow_id_mapping, remove_escrow,
     },
     types::{
         DisputeVote, EscrowEntry, EscrowStatus, HookEventKind, RefundEligibility,
@@ -130,9 +162,156 @@ fn compute_expires_at(env: &Env, timeout_secs: u64) -> Result<u64, QuickexError>
     Ok(expires_at)
 }
 
+/// Whether the caller has already satisfied `require_auth` for an address
+/// within the current invocation frame.
+///
+/// Soroban authorizes an `(address, contract)` pair at most once per frame and
+/// fails the second attempt with `Auth(ExistingValue)` ("frame is already
+/// authorized"). A batch therefore cannot simply call `require_auth` per item:
+/// two items owned by the same address would abort. The batch entry points
+/// instead authorize every *distinct* address exactly once, up front — before
+/// any state is mutated — and then run each item with [`AuthMode::Recorded`].
+///
+/// Collecting authorization up front also means a missing signature fails the
+/// whole transaction before any token has moved, rather than part-way through.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AuthMode {
+    /// The shared body must call `require_auth` for this address.
+    Required,
+    /// The enclosing entry point already recorded auth for this address in
+    /// this frame.
+    Recorded,
+}
+
 // ---------------------------------------------------------------------------
 // deposit
 // ---------------------------------------------------------------------------
+
+/// Shared tail for every deposit variant: write the entry, pull the funds,
+/// emit `EscrowDeposited`, and fire the `Create` hook.
+///
+/// All four deposit entrypoints funnel through here so the storage write,
+/// the token transfer, the event payload, and the hook call can never drift
+/// apart between the single-arbiter and multi-sig paths.
+///
+/// `transfer_amount` is the amount actually pulled from `owner` (the initial
+/// payment for a partially funded escrow); `entry.amount_due` and
+/// `entry.amount_paid` carry the amounts the event reports.
+fn commit_new_escrow(
+    env: &Env,
+    entry: EscrowEntry,
+    commitment: &BytesN<32>,
+    owner: Address,
+    transfer_amount: i128,
+) {
+    let token_address = entry.token.clone();
+    let commitment_bytes: Bytes = commitment.clone().into();
+
+    put_escrow(env, &commitment_bytes, &entry);
+
+    let token_client = token::Client::new(env, &token_address);
+    token_client.transfer(&owner, env.current_contract_address(), &transfer_amount);
+
+    events::publish_escrow_deposited(
+        env,
+        commitment.clone(),
+        owner.clone(),
+        token_address.clone(),
+        entry.amount_due,
+        entry.amount_paid,
+        entry.expires_at,
+    );
+
+    hook::invoke_hooks(
+        env,
+        HookEventKind::Create,
+        commitment,
+        owner,
+        token_address,
+        transfer_amount,
+        0,
+    );
+}
+
+/// Shared per-item body for every deposit variant — the single source of truth
+/// for "validate → derive commitment → write entry → pull funds → emit → hook".
+///
+/// Both the single-item [`deposit`] and the batched `batch::batch_create` call
+/// this, so the storage write, the token transfer, the event payload, and the
+/// hook invocation can never drift apart between the two. `action` supplies the
+/// domain-separation tag for the replay-protection nonce, so a signature minted
+/// for a single deposit can never be replayed against a batch (or vice versa).
+///
+/// Returns the escrow commitment on success.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn deposit_item(
+    env: &Env,
+    token: Address,
+    amount: i128,
+    owner: Address,
+    salt: Bytes,
+    timeout_secs: u64,
+    arbiter: Option<Address>,
+    nonce_val: u64,
+    valid_until: u64,
+    action: ActionType,
+    auth: AuthMode,
+) -> Result<BytesN<32>, QuickexError> {
+    if amount <= 0 {
+        return Err(QuickexError::InvalidAmount);
+    }
+
+    if auth == AuthMode::Required {
+        owner.require_auth();
+    }
+
+    nonce::verify_and_consume(env, &owner, nonce_val, valid_until, action)?;
+
+    // INV-3: validated, overflow-safe expiry computation
+    let expires_at = compute_expires_at(env, timeout_secs)?;
+
+    // Issue #304: deterministic escrow id over the full creation payload.
+    // If an identical request has already been recorded, return the
+    // existing commitment instead of creating a duplicate escrow.
+    let escrow_id =
+        escrow_id::derive_escrow_id(env, &token, amount, &owner, &salt, timeout_secs, &arbiter)?;
+    if let Some(existing) = get_escrow_id_mapping(env, &escrow_id) {
+        return Ok(existing);
+    }
+
+    let (commitment, legacy_commitment) =
+        commitment::amount_commitment_hashes(env, &owner, amount, &salt)?;
+    let now = env.ledger().timestamp();
+
+    let commitment_bytes: Bytes = commitment.clone().into();
+    if has_escrow(env, &commitment_bytes) {
+        return Err(QuickexError::CommitmentAlreadyExists);
+    }
+    if legacy_commitment != commitment {
+        let legacy_commitment_bytes: Bytes = legacy_commitment.into();
+        if has_escrow(env, &legacy_commitment_bytes) {
+            return Err(QuickexError::CommitmentAlreadyExists);
+        }
+    }
+    let entry = EscrowEntry {
+        token, // moved
+        amount_due: amount,
+        amount_paid: amount, // Initial payment is the full amount
+        owner: owner.clone(),
+        status: EscrowStatus::Pending,
+        created_at: now,
+        expires_at,
+        arbiter,
+        arbiters: Vec::new(env),
+        arbiter_threshold: 0,
+        disputed_at: 0,
+    };
+
+    put_escrow_id_mapping(env, &escrow_id, &commitment);
+    commit_new_escrow(env, entry, &commitment, owner, amount);
+
+    Ok(commitment)
+}
 
 /// Deposit funds and create an escrow entry keyed by `SHA256(owner || amount_due || salt)`.
 ///
@@ -166,87 +345,19 @@ pub fn deposit(
     nonce_val: u64,
     valid_until: u64,
 ) -> Result<BytesN<32>, QuickexError> {
-    if amount <= 0 {
-        return Err(QuickexError::InvalidAmount);
-    }
-
-    owner.require_auth();
-
-    nonce::verify_and_consume(env, &owner, nonce_val, valid_until, ActionType::Deposit)?;
-
-    // INV-3: validated, overflow-safe expiry computation
-    let expires_at = compute_expires_at(env, timeout_secs)?;
-
-    // Issue #304: deterministic escrow id over the full creation payload.
-    // If an identical request has already been recorded, return the
-    // existing commitment instead of creating a duplicate escrow.
-    let escrow_id =
-        escrow_id::derive_escrow_id(env, &token, amount, &owner, &salt, timeout_secs, &arbiter)?;
-    if let Some(existing) = get_escrow_id_mapping(env, &escrow_id) {
-        return Ok(existing);
-    }
-
-    let (commitment, legacy_commitment) =
-        commitment::amount_commitment_hashes(env, &owner, amount, &salt)?;
-    let now = env.ledger().timestamp();
-
-    // optimized: build client first (borrows token), then move token into entry
-    // commitment converted to Bytes once, reused
-    let token_client = token::Client::new(env, &token);
-    let commitment_bytes: Bytes = commitment.clone().into();
-    if has_escrow(env, &commitment_bytes) {
-        return Err(QuickexError::CommitmentAlreadyExists);
-    }
-    if legacy_commitment != commitment {
-        let legacy_commitment_bytes: Bytes = legacy_commitment.into();
-        if has_escrow(env, &legacy_commitment_bytes) {
-            return Err(QuickexError::CommitmentAlreadyExists);
-        }
-    }
-    // Atomicity: perform the token transfer BEFORE any storage write so a
-    // failed transfer leaves no escrow entry or id mapping behind.
-    token_client.transfer(&owner, env.current_contract_address(), &amount);
-
-    let entry = EscrowEntry {
-        token, // moved
-        amount_due: amount,
-        amount_paid: amount, // Initial payment is the full amount
-        owner: owner.clone(),
-        status: EscrowStatus::Pending,
-        created_at: now,
-        expires_at,
-        arbiter,
-        arbiters: Vec::new(env),
-        arbiter_threshold: 0,
-        memo,
-        milestones: Vec::new(env),
-    };
-
-    put_escrow(env, &commitment_bytes, &entry);
-    put_escrow_id_mapping(env, &escrow_id, &commitment);
-
-    let token_address = token_client.address.clone();
-    events::publish_escrow_deposited(
+    deposit_item(
         env,
-        commitment.clone(),
-        owner.clone(),
-        token_address.clone(),
+        token,
         amount,
-        amount,
-        expires_at,
-    );
-
-    hook::invoke_hooks(
-        env,
-        HookEventKind::Create,
-        &commitment,
         owner,
-        token_address,
-        amount,
-        0,
-    );
-
-    Ok(commitment)
+        salt,
+        timeout_secs,
+        arbiter,
+        nonce_val,
+        valid_until,
+        ActionType::Deposit,
+        AuthMode::Required,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -305,48 +416,25 @@ pub fn deposit_with_commitment(
         return Err(QuickexError::CommitmentAlreadyExists);
     }
 
-    let token_client = token::Client::new(env, &token);
-    token_client.transfer(&from, env.current_contract_address(), &amount);
-
     let now = env.ledger().timestamp();
 
-    let from_ref = from.clone();
     let entry = EscrowEntry {
         token, // moved
         amount_due: amount,
         amount_paid: amount, // Initial payment is the full amount
-        owner: from,         // moved
+        owner: from.clone(),
         status: EscrowStatus::Pending,
         created_at: now,
         expires_at,
         arbiter,
         arbiters: Vec::new(env),
         arbiter_threshold: 0,
+        disputed_at: 0,
         memo,
         milestones: Vec::new(env),
     };
 
-    put_escrow(env, &commitment_bytes, &entry);
-    let token_addr = token_client.address.clone();
-    events::publish_escrow_deposited(
-        env,
-        commitment.clone(),
-        from_ref.clone(),
-        token_addr.clone(),
-        amount,
-        amount,
-        expires_at,
-    );
-
-    hook::invoke_hooks(
-        env,
-        HookEventKind::Create,
-        &commitment,
-        from_ref,
-        token_addr,
-        amount,
-        0,
-    );
+    commit_new_escrow(env, entry, &commitment, from, amount);
 
     Ok(())
 }
@@ -368,6 +456,7 @@ pub fn deposit_with_commitment(
 ///
 /// # Errors
 /// - [`InvalidAmount`] – initial_payment ≤ 0 or amount_due ≤ 0.
+/// - [`Overpayment`] – initial_payment exceeds amount_due.
 /// - [`InvalidSalt`] – salt > 1024 bytes.
 /// - [`InvalidToken`] – `token` is not a valid contract address.
 ///
@@ -395,6 +484,9 @@ pub fn deposit_partial(
     if amount_due <= 0 {
         return Err(QuickexError::InvalidAmount);
     }
+    if initial_payment > amount_due {
+        return Err(QuickexError::Overpayment);
+    }
 
     owner.require_auth();
 
@@ -412,12 +504,6 @@ pub fn deposit_partial(
     let commitment = commitment::create_amount_commitment(env, owner.clone(), amount_due, salt)?;
     let now = env.ledger().timestamp();
 
-    let token_client = token::Client::new(env, &token);
-    let commitment_bytes: Bytes = commitment.clone().into();
-
-    // Atomicity: transfer first so a failed transfer leaves no escrow entry.
-    token_client.transfer(&owner, env.current_contract_address(), &initial_payment);
-
     let entry = EscrowEntry {
         token, // moved
         amount_due,
@@ -429,32 +515,139 @@ pub fn deposit_partial(
         arbiter,
         arbiters: Vec::new(env),
         arbiter_threshold: 0,
+        disputed_at: 0,
         memo,
         milestones,
     };
 
-    put_escrow(env, &commitment_bytes, &entry);
+    commit_new_escrow(env, entry, &commitment, owner, initial_payment);
 
-    let token_addr = token_client.address.clone();
-    events::publish_escrow_deposited(
+    Ok(commitment)
+}
+
+// ---------------------------------------------------------------------------
+// deposit_multi_sig
+// ---------------------------------------------------------------------------
+
+/// Deposit funds and create an escrow arbitrated by a set of arbiters
+/// (M-of-N), the only entrypoint that puts an escrow into multi-sig mode.
+///
+/// - Transfers `amount` from `owner` to the contract and stores the escrow
+///   under the same amount commitment as [`deposit`].
+/// - Sets `arbiter_threshold = arbiter_threshold` and `arbiters = arbiters`;
+///   the legacy single `arbiter` field stays `None`, because in multi-sig
+///   mode the threshold — not one named address — is the authority.
+/// - If `timeout_secs > 0`, the escrow expires `timeout_secs` seconds after
+///   creation. Pass `0` for a non-expiring escrow.
+///
+/// Multi-sig mode is what makes [`vote_for_dispute`],
+/// [`resolve_dispute_multi_sig`], and [`resolve_dispute_timeout`] reachable:
+/// they all require `arbiter_threshold > 0`, and this is the only path that
+/// can set it.
+///
+/// # Arbiter-set validation
+///
+/// [`dispute_quorum::validate_arbiter_set`] runs before any state is written
+/// and rejects an empty or oversized set, a threshold outside
+/// `1..=arbiters.len()`, and duplicate addresses (a duplicate would let one
+/// arbiter's single vote be counted twice and meet the quorum alone). All of
+/// those surface as [`QuorumOutOfBounds`].
+///
+/// # Idempotency
+///
+/// Like [`deposit`], a repeated request returns the existing commitment
+/// instead of erroring. The deterministic escrow id binds the arbiter set and
+/// threshold ([`escrow_id::derive_multi_sig_escrow_id`]), so a request that
+/// names *different* arbiters is a different escrow rather than a silent
+/// re-submission of the earlier one.
+///
+/// # Errors
+/// - [`InvalidAmount`] – amount ≤ 0.
+/// - [`InvalidSalt`] – salt > 1024 bytes.
+/// - [`QuorumOutOfBounds`] – arbiter set or threshold violates the bounds above.
+/// - [`CommitmentAlreadyExists`] – an escrow already exists for this commitment.
+#[allow(clippy::too_many_arguments)]
+pub fn deposit_multi_sig(
+    env: &Env,
+    token: Address,
+    amount: i128,
+    owner: Address,
+    salt: Bytes,
+    timeout_secs: u64,
+    arbiters: Vec<Address>,
+    arbiter_threshold: u32,
+    nonce_val: u64,
+    valid_until: u64,
+) -> Result<BytesN<32>, QuickexError> {
+    if amount <= 0 {
+        return Err(QuickexError::InvalidAmount);
+    }
+
+    // Reject a malformed arbiter set before spending a nonce or touching the
+    // token balance, so a bad call can never leave a half-created escrow.
+    dispute_quorum::validate_arbiter_set(&arbiters, arbiter_threshold)?;
+
+    owner.require_auth();
+
+    nonce::verify_and_consume(
         env,
-        commitment.clone(),
-        owner.clone(),
-        token_addr.clone(),
-        amount_due,
-        initial_payment,
+        &owner,
+        nonce_val,
+        valid_until,
+        ActionType::DepositMultiSig,
+    )?;
+
+    // INV-3: validated, overflow-safe expiry computation
+    let expires_at = compute_expires_at(env, timeout_secs)?;
+
+    // Issue #304: deterministic escrow id over the full creation payload,
+    // including the arbiter set — otherwise a re-submission with different
+    // arbiters would resolve to the earlier escrow's commitment.
+    let escrow_id = escrow_id::derive_multi_sig_escrow_id(
+        env,
+        &token,
+        amount,
+        &owner,
+        &salt,
+        timeout_secs,
+        &arbiters,
+        arbiter_threshold,
+    )?;
+    if let Some(existing) = get_escrow_id_mapping(env, &escrow_id) {
+        return Ok(existing);
+    }
+
+    let (commitment, legacy_commitment) =
+        commitment::amount_commitment_hashes(env, &owner, amount, &salt)?;
+    let commitment_bytes: Bytes = commitment.clone().into();
+    if has_escrow(env, &commitment_bytes) {
+        return Err(QuickexError::CommitmentAlreadyExists);
+    }
+    if legacy_commitment != commitment {
+        let legacy_commitment_bytes: Bytes = legacy_commitment.into();
+        if has_escrow(env, &legacy_commitment_bytes) {
+            return Err(QuickexError::CommitmentAlreadyExists);
+        }
+    }
+
+    let now = env.ledger().timestamp();
+    let entry = EscrowEntry {
+        token, // moved
+        amount_due: amount,
+        amount_paid: amount,
+        owner: owner.clone(),
+        status: EscrowStatus::Pending,
+        created_at: now,
         expires_at,
-    );
+        // Multi-sig authority lives in `arbiters` + `arbiter_threshold`.
+        arbiter: None,
+        arbiters,
+        arbiter_threshold,
+        disputed_at: 0,
+    };
 
-    hook::invoke_hooks(
-        env,
-        HookEventKind::Create,
-        &commitment,
-        owner,
-        token_addr,
-        initial_payment,
-        0,
-    );
+    put_escrow_id_mapping(env, &escrow_id, &commitment);
+    commit_new_escrow(env, entry, &commitment, owner, amount);
 
     Ok(commitment)
 }
@@ -477,6 +670,7 @@ pub fn deposit_partial(
 /// - [`InvalidAmount`] – payment_amount ≤ 0.
 /// - [`CommitmentNotFound`] – no escrow for the given commitment.
 /// - [`AlreadySpent`] – escrow already in a terminal state.
+/// - [`EscrowExpired`] – escrow has passed its expiry.
 /// - [`Overpayment`] – payment_amount exceeds the remaining amount due.
 /// - [`Overflow`] – arithmetic overflow while accumulating `amount_paid`.
 ///
@@ -512,6 +706,10 @@ pub fn partial_payment(
     // INV-5: terminal states are final
     if entry.status != EscrowStatus::Pending {
         return Err(QuickexError::AlreadySpent);
+    }
+
+    if is_expired(env, &entry) {
+        return Err(QuickexError::EscrowExpired);
     }
 
     // Calculate remaining amount due
@@ -587,43 +785,34 @@ pub fn partial_payment(
 // withdraw – authorization matrix enforced (SC‑W6‑03)
 // ---------------------------------------------------------------------------
 
-/// Withdraw escrowed funds by proving commitment ownership.
+/// Shared per-item body for withdrawal — the single source of truth for
+/// "recompute commitment → validate state → mark spent → route payout → emit → hook".
 ///
-/// The caller (`to`) must authorize. The commitment is recomputed from
-/// `to`, `amount_due`, and `salt` and must match an existing pending escrow.
-/// The escrow must be fully paid (amount_paid >= amount_due).
+/// Both the single-item [`withdraw`] and the batched `batch::batch_release` call
+/// this, so the INV-1/INV-4/INV-5 checks, the fee-aware payout, the event
+/// payload, and the hook invocation can never drift apart between the two.
+/// `action` supplies the domain-separation tag for the replay-protection nonce.
 ///
-/// # Time-lock enforcement
-/// Enforces INV-1: if `expires_at > 0` and ledger timestamp >= `expires_at`,
-/// this function MUST fail. There is no admin override or bypass.
-///
-/// # Errors
-/// - [`InvalidAmount`] – amount_due ≤ 0.
-/// - [`CommitmentNotFound`] – no escrow for computed commitment.
-/// - [`EscrowExpired`] – escrow has passed its expiry.
-/// - [`AlreadySpent`] – escrow already spent or refunded.
-/// - [`InvalidCommitment`] – stored amount_due ≠ requested amount_due.
-/// - [`Overpayment`] – escrow is not fully paid yet.
-/// - [`Overflow`] – arithmetic overflow while computing the payout/fee.
-///
-/// # Atomicity
-/// The payout transfer is performed before the status is set to `Spent`. If the
-/// transfer fails, the escrow remains `Pending` and no success event is emitted.
-pub fn withdraw(
+/// Returns the resolved escrow commitment on success.
+pub(crate) fn withdraw_item(
     env: &Env,
     amount: i128,
     to: Address,
     salt: Bytes,
     nonce_val: u64,
     valid_until: u64,
-) -> Result<bool, QuickexError> {
+    action: ActionType,
+    auth: AuthMode,
+) -> Result<BytesN<32>, QuickexError> {
     if amount <= 0 {
         return Err(QuickexError::InvalidAmount);
     }
 
-    to.require_auth();
+    if auth == AuthMode::Required {
+        to.require_auth();
+    }
 
-    nonce::verify_and_consume(env, &to, nonce_val, valid_until, ActionType::Withdraw)?;
+    nonce::verify_and_consume(env, &to, nonce_val, valid_until, action)?;
 
     let (commitment, legacy_commitment) =
         commitment::amount_commitment_hashes(env, &to, amount, &salt)?;
@@ -696,44 +885,73 @@ pub fn withdraw(
         fee_amount,
     );
 
-    Ok(true)
+    Ok(commitment)
+}
+
+/// Withdraw escrowed funds by proving commitment ownership.
+///
+/// The caller (`to`) must authorize. The commitment is recomputed from
+/// `to`, `amount_due`, and `salt` and must match an existing pending escrow.
+/// The escrow must be fully paid (amount_paid >= amount_due).
+///
+/// # Time-lock enforcement
+/// Enforces INV-1: if `expires_at > 0` and ledger timestamp >= `expires_at`,
+/// this function MUST fail. There is no admin override or bypass.
+///
+/// # Errors
+/// - [`InvalidAmount`] – amount_due ≤ 0.
+/// - [`CommitmentNotFound`] – no escrow for computed commitment.
+/// - [`EscrowExpired`] – escrow has passed its expiry.
+/// - [`AlreadySpent`] – escrow already spent or refunded.
+/// - [`InvalidCommitment`] – stored amount_due ≠ requested amount_due.
+/// - [`Overpayment`] – escrow is not fully paid yet.
+pub fn withdraw(
+    env: &Env,
+    amount: i128,
+    to: Address,
+    salt: Bytes,
+    nonce_val: u64,
+    valid_until: u64,
+) -> Result<bool, QuickexError> {
+    withdraw_item(
+        env,
+        amount,
+        to,
+        salt,
+        nonce_val,
+        valid_until,
+        ActionType::Withdraw,
+        AuthMode::Required,
+    )
+    .map(|_| true)
 }
 
 // ---------------------------------------------------------------------------
 // refund
 // ---------------------------------------------------------------------------
 
-/// Refund an expired escrow back to its original owner.
+/// Shared per-item body for refund — the single source of truth for
+/// "load entry → validate state → mark refunded → return funds → emit → hook".
 ///
-/// - Only callable after `expires_at` has been reached (and `expires_at > 0`).
-/// - Caller must be the original depositor (`entry.owner`).
-/// - Escrow must still be `Pending`.
-///
-/// # Time-lock enforcement
-/// Enforces INV-2: both conditions must hold simultaneously —
-/// `expires_at > 0` (was set) AND `now >= expires_at` (has elapsed).
-/// A non-expiring escrow (`expires_at == 0`) can never be refunded.
-///
-/// # Errors
-/// - [`CommitmentNotFound`] – no escrow for the given commitment.
-/// - [`AlreadySpent`] – escrow already in a terminal state (INV-5).
-/// - [`InvalidDisputeState`] – escrow is disputed, funds locked (INV-4).
-/// - [`EscrowNotExpired`] – expiry not set or not yet reached (INV-2).
-/// - [`InvalidOwner`] – caller is not the original owner.
-///
-/// # Atomicity
-/// The refund transfer is performed before the status is set to `Refunded`. If
-/// the transfer fails, the escrow remains `Pending` and no event is emitted.
-pub fn refund(
+/// Both the single-item [`refund`] and the batched `batch::batch_refund` call
+/// this, so the INV-2/INV-4/INV-5 checks, the owner check, the transfer back to
+/// `entry.owner`, the event payload, and the hook invocation can never drift
+/// apart between the two. `action` supplies the domain-separation tag for the
+/// replay-protection nonce.
+pub(crate) fn refund_item(
     env: &Env,
     commitment: BytesN<32>,
     caller: Address,
     nonce_val: u64,
     valid_until: u64,
+    action: ActionType,
+    auth: AuthMode,
 ) -> Result<(), QuickexError> {
-    caller.require_auth();
+    if auth == AuthMode::Required {
+        caller.require_auth();
+    }
 
-    nonce::verify_and_consume(env, &caller, nonce_val, valid_until, ActionType::Refund)?;
+    nonce::verify_and_consume(env, &caller, nonce_val, valid_until, action)?;
 
     let commitment_bytes: Bytes = commitment.clone().into();
     let entry: EscrowEntry =
@@ -789,6 +1007,41 @@ pub fn refund(
     );
 
     Ok(())
+}
+
+/// Refund an expired escrow back to its original owner.
+///
+/// - Only callable after `expires_at` has been reached (and `expires_at > 0`).
+/// - Caller must be the original depositor (`entry.owner`).
+/// - Escrow must still be `Pending`.
+///
+/// # Time-lock enforcement
+/// Enforces INV-2: both conditions must hold simultaneously —
+/// `expires_at > 0` (was set) AND `now >= expires_at` (has elapsed).
+/// A non-expiring escrow (`expires_at == 0`) can never be refunded.
+///
+/// # Errors
+/// - [`CommitmentNotFound`] – no escrow for the given commitment.
+/// - [`AlreadySpent`] – escrow already in a terminal state (INV-5).
+/// - [`InvalidDisputeState`] – escrow is disputed, funds locked (INV-4).
+/// - [`EscrowNotExpired`] – expiry not set or not yet reached (INV-2).
+/// - [`InvalidOwner`] – caller is not the original owner.
+pub fn refund(
+    env: &Env,
+    commitment: BytesN<32>,
+    caller: Address,
+    nonce_val: u64,
+    valid_until: u64,
+) -> Result<(), QuickexError> {
+    refund_item(
+        env,
+        commitment,
+        caller,
+        nonce_val,
+        valid_until,
+        ActionType::Refund,
+        AuthMode::Required,
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -917,127 +1170,6 @@ pub fn get_refund_eligibility(env: &Env, commitment: BytesN<32>) -> RefundEligib
 // TTL & Cleanup
 // ---------------------------------------------------------------------------
 
-/// Extend the storage TTL of an escrow record.
-///
-/// Any user can call this to keep an escrow from being archived.
-pub fn extend_escrow_ttl(env: &Env, commitment: BytesN<32>) -> Result<(), QuickexError> {
-    let commitment_bytes: Bytes = commitment.into();
-    if !extend_escrow_storage_ttl(env, &commitment_bytes) {
-        return Err(QuickexError::CommitmentNotFound);
-    }
-    Ok(())
-}
-
-/// Extend an escrow's expiry date by a configurable time period.
-///
-/// # Arguments
-/// - `commitment`: The escrow commitment hash
-/// - `extension_secs`: Number of seconds to extend the expiry
-/// - `max_extensions`: Maximum number of extensions allowed (e.g., 3)
-/// - `max_lifetime_secs`: Maximum total lifetime after all extensions
-///
-/// # Errors
-/// - [`CommitmentNotFound`] – no escrow for the given commitment.
-/// - [`AlreadySpent`] – escrow is not in `Pending` or `Disputed` status.
-/// - [`MaxExtensionsReached`] – escrow has already been extended max_extensions times.
-/// - [`ExtensionExceedsMaxLifetime`] – extension would exceed max_lifetime_secs.
-/// - [`InvalidTimeout`] – extension_secs would overflow when added to current expires_at.
-/// - [`Overflow`] – arithmetic overflow while computing the extension fee or count.
-pub fn extend_escrow_expiry(
-    env: &Env,
-    commitment: BytesN<32>,
-    extension_secs: u64,
-    max_extensions: u32,
-    max_lifetime_secs: u64,
-) -> Result<(), QuickexError> {
-    let commitment_bytes: Bytes = commitment.clone().into();
-    let mut entry: EscrowEntry =
-        get_escrow(env, &commitment_bytes).ok_or(QuickexError::CommitmentNotFound)?;
-
-    if entry.status != EscrowStatus::Pending && entry.status != EscrowStatus::Disputed {
-        return Err(QuickexError::AlreadySpent);
-    }
-
-    let extension_cfg = storage::get_ttl_extension_fee_config(env);
-    let fee = if extension_secs == 0 {
-        0
-    } else {
-        // Checked arithmetic: reject overflow instead of wrapping/saturating.
-        let raw = (extension_secs as i128)
-            .checked_mul(extension_cfg.fee_per_second)
-            .ok_or(QuickexError::Overflow)?;
-        let floored = raw.max(extension_cfg.min_fee);
-        if extension_cfg.max_fee > 0 {
-            floored.min(extension_cfg.max_fee)
-        } else {
-            floored
-        }
-    };
-
-    let mut extension_record = storage::get_escrow_extension(env, &commitment_bytes)
-        .unwrap_or(crate::types::EscrowExtension {
-            commitment: commitment.clone(),
-            extension_count: 0,
-            last_extended_at: 0,
-            new_expires_at: entry.expires_at,
-        });
-
-    if extension_record.extension_count >= max_extensions {
-        return Err(QuickexError::MaxExtensionsReached);
-    }
-
-    let current_expires_at = if entry.expires_at > 0 {
-        entry.expires_at
-    } else {
-        env.ledger().timestamp()
-    };
-
-    let new_expires_at = current_expires_at.saturating_add(extension_secs);
-    if new_expires_at == u64::MAX {
-        return Err(QuickexError::InvalidTimeout);
-    }
-
-    let creation_time = entry.created_at;
-    let max_expires_at = creation_time.saturating_add(max_lifetime_secs);
-    if new_expires_at > max_expires_at {
-        return Err(QuickexError::ExtensionExceedsMaxLifetime);
-    }
-
-    let token_client = token::Client::new(env, &entry.token);
-    let platform_wallet = storage::get_platform_wallet(env).unwrap_or_else(|| env.current_contract_address());
-
-    if fee > 0 {
-        let contract_balance = token_client.balance(&env.current_contract_address());
-        let charge = fee.min(contract_balance.max(0));
-        if charge > 0 {
-            token_client.transfer(&env.current_contract_address(), &platform_wallet, &charge);
-        }
-    }
-
-    entry.expires_at = new_expires_at;
-    put_escrow(env, &commitment_bytes, &entry);
-
-    extension_record.extension_count = extension_record
-        .extension_count
-        .checked_add(1)
-        .ok_or(QuickexError::Overflow)?;
-    extension_record.last_extended_at = env.ledger().timestamp();
-    extension_record.new_expires_at = new_expires_at;
-    storage::put_escrow_extension(env, &commitment_bytes, &extension_record);
-
-    events::publish_escrow_extension_fee_charged(env, commitment.clone(), fee, extension_secs);
-    events::publish_escrow_extension_applied(
-        env,
-        commitment.clone(),
-        extension_record.extension_count,
-        extension_secs,
-        fee,
-        new_expires_at,
-    );
-
-    Ok(())
-}
-
 /// Cleanup terminal escrow entries to reclaim storage deposits.
 ///
 /// Only escrows in `Spent` or `Refunded` status can be removed.
@@ -1147,21 +1279,42 @@ pub fn cleanup_escrow_batch(env: &Env, commitments: Vec<BytesN<32>>) -> Result<u
 /// Initiate a dispute for a pending escrow, locking the funds.
 ///
 /// - Any participant can call this function.
-/// - Requires an assigned arbiter.
+/// - Requires an arbitration authority: a single `arbiter`, or — in multi-sig
+///   mode — a non-empty `arbiters` set. Escrows created by
+///   [`deposit_multi_sig`] carry only the latter.
 /// - Escrow must be in `Pending` status.
 /// - Changes status to `Disputed`, locking funds until resolution(INV4)
+/// - In multi-sig mode (`arbiter_threshold > 0`), freezes a
+///   [`dispute_quorum::DisputeQuorumSnapshot`] from the *current* admin
+///   quorum policy (Issue #865 / SC-W8-04). Later changes to that policy
+///   never affect this dispute. Single-arbiter disputes keep emitting
+///   [`events::EscrowDisputedEvent`]; multi-sig disputes emit
+///   [`events::MultiSigEscrowDisputedEvent`], which carries the whole set
+///   instead of one address.
 ///
 /// # Errors
 /// - [`CommitmentNotFound`] – no escrow for the given commitment.
-/// - [`NoArbiter`] – no arbiter assigned to the escrow.
+/// - [`NoArbiter`] – no arbiter assigned to the escrow, or multi-sig mode is
+///   flagged (`arbiter_threshold > 0`) with no arbiters assigned.
 /// - [`InvalidDisputeState`] – escrow is not in `Pending` status.
 pub fn dispute(env: &Env, commitment: BytesN<32>) -> Result<(), QuickexError> {
     let commitment_bytes: Bytes = commitment.clone().into();
     let entry: EscrowEntry =
         get_escrow(env, &commitment_bytes).ok_or(QuickexError::CommitmentNotFound)?;
 
-    // Guard: must have an arbiter assigned
-    let arbiter = entry.arbiter.as_ref().ok_or(QuickexError::NoArbiter)?;
+    // Guard: the escrow must name an arbitration authority. `arbiter_threshold
+    // > 0` is the mode switch, so a multi-sig escrow is authorized by
+    // `arbiters` and a single-arbiter escrow by `arbiter`. An escrow carrying
+    // neither can never be resolved and must not be disputable.
+    let multi_sig = entry.arbiter_threshold > 0;
+    let single_arbiter: Option<Address> = entry.arbiter.clone();
+    if multi_sig {
+        if entry.arbiters.is_empty() {
+            return Err(QuickexError::NoArbiter);
+        }
+    } else if single_arbiter.is_none() {
+        return Err(QuickexError::NoArbiter);
+    }
 
     // Guard: escrow must be in Pending state
     if entry.status != EscrowStatus::Pending {
@@ -1170,9 +1323,33 @@ pub fn dispute(env: &Env, commitment: BytesN<32>) -> Result<(), QuickexError> {
 
     let mut updated = entry.clone();
     updated.status = EscrowStatus::Disputed;
+    // Record when the dispute opened so the timeout fallback can compute its
+    // deadline (Issue #700).
+    updated.disputed_at = env.ledger().timestamp();
     put_escrow(env, &commitment_bytes, &updated);
 
-    events::publish_escrow_disputed(env, commitment, arbiter.clone());
+    match (multi_sig, single_arbiter) {
+        // Freeze the quorum requirement from the live policy so later admin
+        // changes cannot alter this dispute (Issue #865 / SC-W8-04).
+        (true, _) => {
+            let disputed_at = env.ledger().timestamp();
+            dispute_quorum::open_snapshot(
+                env,
+                &commitment_bytes,
+                disputed_at,
+                entry.arbiters.len(),
+            );
+            events::publish_multi_sig_escrow_disputed(
+                env,
+                commitment,
+                entry.arbiters,
+                entry.arbiter_threshold,
+            );
+        }
+        (false, Some(arbiter)) => events::publish_escrow_disputed(env, commitment, arbiter),
+        // Unreachable: the guard above already returned `NoArbiter`.
+        (false, None) => return Err(QuickexError::NoArbiter),
+    }
 
     Ok(())
 }
@@ -1186,6 +1363,11 @@ pub fn dispute(env: &Env, commitment: BytesN<32>) -> Result<(), QuickexError> {
 /// - Only callable by the assigned arbiter (or a globally authorized Arbiter role).
 /// - Escrow must be in `Disputed` status (INV4).
 /// - Arbiter decides whether funds go to owner (refund) or recipient (spend).
+/// - Refuses multi-sig escrows (`arbiter_threshold > 0`) outright, including
+///   for a global Arbiter: those are resolved by quorum through
+///   [`resolve_dispute_multi_sig`] (or [`resolve_dispute_timeout`]), so
+///   honouring a single-caller resolution here would let one address bypass
+///   the M-of-N requirement the depositor configured.
 ///
 /// # Arguments
 /// - `commitment`: The escrow commitment hash
@@ -1195,12 +1377,8 @@ pub fn dispute(env: &Env, commitment: BytesN<32>) -> Result<(), QuickexError> {
 /// # Errors
 /// - [`CommitmentNotFound`] – no escrow for the given commitment.
 /// - [`NotArbiter`] – caller is not the assigned arbiter.
-/// - [`InvalidDisputeState`] – escrow is not in `Disputed` status.
-/// - [`Overflow`] – arithmetic overflow while computing the payout/fee.
-///
-/// # Atomicity
-/// The payout/refund transfer is performed before the status is updated. If the
-/// transfer fails, the escrow remains `Disputed` and no success event is emitted.
+/// - [`InvalidDisputeState`] – escrow is not in `Disputed` status, or the
+///   escrow is in multi-sig mode and must be resolved by quorum.
 pub fn resolve_dispute(
     env: &Env,
     caller: Address,
@@ -1213,6 +1391,14 @@ pub fn resolve_dispute(
     let commitment_bytes: Bytes = commitment.clone().into();
     let entry: EscrowEntry =
         get_escrow(env, &commitment_bytes).ok_or(QuickexError::CommitmentNotFound)?;
+
+    // Guard: a multi-sig escrow is only ever resolved by quorum. Checked
+    // before `require_auth`/nonce consumption so a doomed call fails fast
+    // without burning the caller's nonce, and so the mode check cannot be
+    // ordered behind the global-Arbiter bypass below.
+    if entry.arbiter_threshold > 0 {
+        return Err(QuickexError::InvalidDisputeState);
+    }
 
     // Guard: caller must be either the assigned arbiter OR have the global Arbiter role.
     caller.require_auth();
@@ -1319,13 +1505,40 @@ pub fn resolve_dispute(
 // vote_for_dispute (multi-sig)
 // ---------------------------------------------------------------------------
 
+/// Get a dispute's frozen quorum snapshot, lazily computing one from the
+/// current policy if this dispute predates the SC-W8-04 quorum feature.
+///
+/// A lazily-created snapshot is itself frozen from that point on — this only
+/// bridges disputes opened by an older contract version; it never re-reads
+/// the live config for a dispute that already has a snapshot.
+fn ensure_quorum_snapshot(
+    env: &Env,
+    commitment_bytes: &Bytes,
+    entry: &EscrowEntry,
+) -> dispute_quorum::DisputeQuorumSnapshot {
+    if let Some(snapshot) = dispute_quorum::get_snapshot(env, commitment_bytes) {
+        return snapshot;
+    }
+    dispute_quorum::open_snapshot(
+        env,
+        commitment_bytes,
+        env.ledger().timestamp(),
+        entry.arbiters.len(),
+    );
+    dispute_quorum::get_snapshot(env, commitment_bytes)
+        .expect("snapshot was just written unconditionally")
+}
+
 /// Cast a vote on a disputed escrow (multi-sig mode).
 ///
 /// - Only callable by one of the assigned arbiters.
 /// - Escrow must be in `Disputed` status.
 /// - Each arbiter can only vote once per dispute.
 /// - Does not resolve the dispute immediately; only records the vote.
-/// - When the threshold is reached, the dispute can be resolved via `resolve_dispute_multi_sig`.
+/// - When quorum is reached, the dispute can be resolved via `resolve_dispute_multi_sig`.
+/// - Voting closes at the dispute's frozen quorum-snapshot deadline
+///   (Issue #865 / SC-W8-04); once quorum is missed past that point, see
+///   `resolve_dispute_timeout`.
 ///
 /// # Arguments
 /// - `caller`: The arbiter casting the vote
@@ -1337,6 +1550,9 @@ pub fn resolve_dispute(
 /// - [`InvalidDisputeState`] – escrow is not in `Disputed` status.
 /// - [`NotAnArbiter`] – caller is not one of the assigned arbiters.
 /// - [`ArbiterAlreadyVoted`] – caller has already voted on this dispute.
+/// - [`InvalidDisputeState`] – also returned once the dispute's voting
+///   deadline has passed (Issue #865 / SC-W8-04); reuses this code rather
+///   than a dedicated variant to stay under Soroban's 50-case error-enum cap.
 pub fn vote_for_dispute(
     env: &Env,
     caller: Address,
@@ -1392,6 +1608,12 @@ pub fn vote_for_dispute(
         return Err(QuickexError::ArbiterAlreadyVoted);
     }
 
+    // Guard: voting closes at the dispute's frozen quorum deadline (SC-W8-04)
+    let snapshot = ensure_quorum_snapshot(env, &commitment_bytes, &entry);
+    if env.ledger().timestamp() > snapshot.deadline {
+        return Err(QuickexError::InvalidDisputeState);
+    }
+
     // Record the vote
     let vote = DisputeVote {
         arbiter: caller.clone(),
@@ -1401,8 +1623,13 @@ pub fn vote_for_dispute(
 
     put_dispute_vote(env, &commitment_bytes, &caller, &vote);
 
-    // Count current votes
-    let vote_count = count_dispute_votes(env, &commitment_bytes, &entry.arbiters);
+    // Count fresh (non-expired) votes
+    let vote_count = count_dispute_votes(
+        env,
+        &commitment_bytes,
+        &entry.arbiters,
+        snapshot.vote_ttl_secs,
+    );
 
     // Emit vote cast event
     events::publish_arbiter_vote_cast(
@@ -1411,7 +1638,7 @@ pub fn vote_for_dispute(
         caller,
         resolve_for_owner,
         vote_count,
-        entry.arbiter_threshold,
+        snapshot.required_votes,
     );
 
     Ok(())
@@ -1421,12 +1648,86 @@ pub fn vote_for_dispute(
 // resolve_dispute_multi_sig
 // ---------------------------------------------------------------------------
 
+/// Fresh votes for a dispute, bucketed by the side each arbiter voted for.
+///
+/// The voter lists mirror the counts exactly, and are drawn from the same
+/// `entry.arbiters` set the counts are tallied over — so an address outside the
+/// escrow's arbiter set can never reach the fee split any more than it can
+/// reach quorum. `recipient_voters` is the recipient-side set that
+/// [`resolve_dispute_multi_sig`] pays the arbiter fee to.
+struct FreshVoteTally {
+    for_owner: u32,
+    for_recipient: u32,
+    recipient_voters: Vec<Address>,
+}
+
+/// Tally fresh (non-expired) votes for each side of a dispute, recording which
+/// arbiters voted on the recipient side.
+fn tally_fresh_votes(
+    env: &Env,
+    commitment_bytes: &Bytes,
+    arbiters: &Vec<Address>,
+    vote_ttl_secs: u64,
+) -> FreshVoteTally {
+    let now = env.ledger().timestamp();
+    let mut tally = FreshVoteTally {
+        for_owner: 0,
+        for_recipient: 0,
+        recipient_voters: Vec::new(env),
+    };
+
+    for arbiter in arbiters.iter() {
+        if let Some(vote) = get_dispute_vote(env, commitment_bytes, &arbiter) {
+            if now > vote.voted_at.saturating_add(vote_ttl_secs) {
+                continue; // expired; does not count toward quorum or the outcome
+            }
+            if vote.resolve_for_owner {
+                tally.for_owner += 1;
+            } else {
+                tally.for_recipient += 1;
+                tally.recipient_voters.push_back(arbiter);
+            }
+        }
+    }
+
+    tally
+}
+
 /// Resolve a disputed escrow using multi-sig arbitration.
 ///
-/// - Can be called by anyone once the threshold is met.
+/// - Can be called by anyone once quorum is met.
 /// - Escrow must be in `Disputed` status.
-/// - Requires that the number of votes >= threshold.
-/// - Determines the outcome based on majority vote among the votes cast.
+/// - Requires that the number of *fresh* votes >= the dispute's frozen quorum
+///   snapshot (Issue #865 / SC-W8-04); expired votes count toward neither
+///   quorum nor the outcome.
+/// - Determines the outcome based on majority among fresh votes cast.
+/// - If quorum cannot be reached before the snapshot's deadline, see
+///   `resolve_dispute_timeout` for the fallback resolution path.
+///
+/// # Arbiter fee
+///
+/// When the escrow's token has a per-asset config with `arbiter_bps > 0`, the
+/// arbiter share of the fee is paid on the `Spent` path (i.e. when the majority
+/// voted for the recipient). The refund path charges no fee at all.
+///
+/// It is split **equally across the arbiters who cast a fresh vote for the
+/// winning (recipient) side**, drawn from `entry.arbiters` — the same set the
+/// outcome is tallied over, so an address outside the escrow's arbiter set
+/// cannot receive any of it. Each receives
+/// `floor(arbiter_portion / winner_count)`; the division remainder stays with
+/// the platform collector, so the split never overpays.
+///
+/// The resolving caller is deliberately *not* the beneficiary. Unlike
+/// [`resolve_dispute`], this function is permissionless — it takes no `caller`
+/// argument and anyone may submit it once quorum is met — so paying the
+/// submitting caller would hand the arbiter fee to an arbitrary address that
+/// could simply front-run a resolution it had no part in. The arbiters whose
+/// votes produced the outcome are the parties actually owed.
+///
+/// This mirrors the single-arbiter rule in [`resolve_dispute`], which pays
+/// `Some(&caller)` because there the caller is necessarily the authorized
+/// arbiter. Both paths are the same policy — the fee goes to the arbiters that
+/// decided the case — specialised to each resolution path's authority model.
 ///
 /// # Arguments
 /// - `commitment`: The escrow commitment hash
@@ -1435,12 +1736,7 @@ pub fn vote_for_dispute(
 /// # Errors
 /// - [`CommitmentNotFound`] – no escrow for the given commitment.
 /// - [`InvalidDisputeState`] – escrow is not in `Disputed` status.
-/// - [`InsufficientVotes`] – threshold has not been reached yet.
-/// - [`Overflow`] – arithmetic overflow while tallying votes or computing fees.
-///
-/// # Atomicity
-/// The payout/refund transfer is performed before the status is updated. If the
-/// transfer fails, the escrow remains `Disputed` and no success event is emitted.
+/// - [`InsufficientVotes`] – quorum has not been reached yet.
 pub fn resolve_dispute_multi_sig(
     env: &Env,
     commitment: BytesN<32>,
@@ -1460,34 +1756,31 @@ pub fn resolve_dispute_multi_sig(
         return Err(QuickexError::NoArbiter);
     }
 
-    // Count votes
-    let vote_count = count_dispute_votes(env, &commitment_bytes, &entry.arbiters);
+    let snapshot = ensure_quorum_snapshot(env, &commitment_bytes, &entry);
 
-    // Guard: threshold must be met
-    if vote_count < entry.arbiter_threshold {
+    // Count fresh votes
+    let vote_count = count_dispute_votes(
+        env,
+        &commitment_bytes,
+        &entry.arbiters,
+        snapshot.vote_ttl_secs,
+    );
+
+    // Guard: quorum must be met
+    if vote_count < snapshot.required_votes {
         return Err(QuickexError::InsufficientVotes);
     }
 
-    // Count votes for each side
-    let mut votes_for_owner: u32 = 0;
-    let mut votes_for_recipient: u32 = 0;
-
-    for arbiter in entry.arbiters.iter() {
-        if let Some(vote) = get_dispute_vote(env, &commitment_bytes, &arbiter) {
-            if vote.resolve_for_owner {
-                votes_for_owner = votes_for_owner
-                    .checked_add(1)
-                    .ok_or(QuickexError::Overflow)?;
-            } else {
-                votes_for_recipient = votes_for_recipient
-                    .checked_add(1)
-                    .ok_or(QuickexError::Overflow)?;
-            }
-        }
-    }
+    // Tally fresh votes for each side
+    let tally = tally_fresh_votes(
+        env,
+        &commitment_bytes,
+        &entry.arbiters,
+        snapshot.vote_ttl_secs,
+    );
 
     // Determine outcome by majority
-    let resolve_for_owner = votes_for_owner >= votes_for_recipient;
+    let resolve_for_owner = tally.for_owner >= tally.for_recipient;
 
     let (final_status, recipient_address) = if resolve_for_owner {
         (EscrowStatus::Refunded, entry.owner.clone())
@@ -1498,12 +1791,15 @@ pub fn resolve_dispute_multi_sig(
     // Atomicity: perform the transfer BEFORE mutating status so a failed
     // transfer leaves the escrow `Disputed` and emits no success event.
     let fee_amount = if final_status == EscrowStatus::Spent {
-        let (_payout_amount, fee) = fee_router::route_payout_price_aware(
+        // Issue #1005: the arbiter share is split across the arbiters whose
+        // fresh votes decided the outcome, not across whoever submitted this
+        // transaction. See the "Arbiter fee" section of this function's docs.
+        let (_payout_amount, fee) = fee_router::route_payout_price_aware_split(
             env,
             &entry.token,
             &recipient_address,
             entry.amount_paid,
-            None,
+            &tally.recipient_voters,
         )?;
         fee
     } else {
@@ -1526,7 +1822,7 @@ pub fn resolve_dispute_multi_sig(
         commitment.clone(),
         resolve_for_owner,
         vote_count,
-        entry.arbiter_threshold,
+        snapshot.required_votes,
         entry.amount_paid,
     );
 
@@ -1569,85 +1865,186 @@ pub fn resolve_dispute_multi_sig(
 
     Ok(())
 }
+
 // ---------------------------------------------------------------------------
-// submit_dispute_evidence
+// resolve_dispute_timeout (quorum fallback)
 // ---------------------------------------------------------------------------
 
-/// Submit evidence for a disputed escrow.
+/// Fallback resolution for a multi-sig dispute that missed quorum before its
+/// voting deadline (Issue #865 / SC-W8-04 AC3).
 ///
-/// - Can be called by either party of the disputed escrow.
-/// - Escrow must be in `Disputed` status.
-/// - Evidence is stored on-chain with a hash and submitter address.
-/// - Events are emitted for evidence submission.
-/// - Maximum evidence size is enforced (e.g., 2048 bytes for hash).
+/// Callable by anyone once the dispute's frozen quorum-snapshot deadline has
+/// passed with too few fresh votes to resolve normally. Deterministically
+/// refunds the owner — the same fail-closed default this contract uses
+/// elsewhere (e.g. the oracle aggregator) when it cannot safely determine an
+/// alternative outcome — so funds are never permanently stuck behind a
+/// quorum arbiters failed to reach in time.
 ///
 /// # Arguments
 /// - `commitment`: The escrow commitment hash
-/// - `evidence_hash`: SHA256 hash of the evidence data
-/// - `submitter`: Address of the party submitting evidence (must authorize)
 ///
 /// # Errors
 /// - [`CommitmentNotFound`] – no escrow for the given commitment.
-/// - [`InvalidDisputeState`] – escrow is not in `Disputed` status.
-/// - [`InvalidEvidenceHash`] – evidence hash is invalid (all zeros).
-/// - [`EvidenceSizeExceeded`] – evidence hash size exceeds maximum.
-pub fn submit_dispute_evidence(
-    env: &Env,
-    commitment: BytesN<32>,
-    evidence_hash: BytesN<32>,
-    submitter: Address,
-) -> Result<(), QuickexError> {
-    submitter.require_auth();
-
+/// - [`InvalidDisputeState`] – escrow is not in `Disputed` status; also
+///   returned when the voting deadline has not passed yet, or when fresh
+///   votes already meet quorum (call `resolve_dispute_multi_sig` instead).
+///   These share one code rather than dedicated variants to stay under
+///   Soroban's 50-case error-enum cap (Issue #865 / SC-W8-04).
+/// - [`NoArbiter`] – not a multi-sig dispute.
+pub fn resolve_dispute_timeout(env: &Env, commitment: BytesN<32>) -> Result<(), QuickexError> {
     let commitment_bytes: Bytes = commitment.clone().into();
     let entry: EscrowEntry =
         get_escrow(env, &commitment_bytes).ok_or(QuickexError::CommitmentNotFound)?;
 
-    // Guard: escrow must be in Disputed state
     if entry.status != EscrowStatus::Disputed {
         return Err(QuickexError::InvalidDisputeState);
     }
-
-    // Validate evidence hash (not all zeros)
-    let zero_hash = BytesN::<32>::from_array(env, &[0u8; 32]);
-    if evidence_hash == zero_hash {
-        return Err(QuickexError::InvalidEvidenceHash);
+    if entry.arbiter_threshold == 0 {
+        return Err(QuickexError::NoArbiter);
     }
 
-    // Maximum evidence size check (32 bytes for hash is always OK)
-    // Size check for the evidence_hash itself (already 32 bytes)
-    if 32 > 2048 {
-        return Err(QuickexError::EvidenceSizeExceeded);
+    let snapshot = ensure_quorum_snapshot(env, &commitment_bytes, &entry);
+
+    // Fallback only applies past the deadline (SC-W8-04).
+    if env.ledger().timestamp() <= snapshot.deadline {
+        return Err(QuickexError::InvalidDisputeState);
     }
 
-    // Check if evidence from this submitter already exists
-    if storage::has_dispute_evidence(env, &commitment_bytes, &evidence_hash) {
-        // Silently return OK if evidence already exists (idempotent)
-        return Ok(());
+    let vote_count = count_dispute_votes(
+        env,
+        &commitment_bytes,
+        &entry.arbiters,
+        snapshot.vote_ttl_secs,
+    );
+    // If quorum is still reachable with fresh votes, the caller should use
+    // `resolve_dispute_multi_sig` instead of forcing the owner-refund default.
+    if vote_count >= snapshot.required_votes {
+        return Err(QuickexError::InvalidDisputeState);
     }
 
-    // Store evidence
-    let evidence = crate::types::DisputeEvidence {
-        commitment: commitment.clone(),
-        evidence_hash: evidence_hash.clone(),
-        submitted_by: submitter.clone(),
-        submitted_at: env.ledger().timestamp(),
-    };
+    let mut updated = entry.clone();
+    updated.status = EscrowStatus::Refunded;
+    put_escrow(env, &commitment_bytes, &updated);
 
-    storage::put_dispute_evidence(env, &commitment_bytes, &evidence);
+    let token_client = token::Client::new(env, &entry.token);
+    token_client.transfer(
+        &env.current_contract_address(),
+        &entry.owner,
+        &entry.amount_paid,
+    );
 
-    // Emit event
-    events::publish_dispute_evidence_submitted(env, commitment, evidence_hash, submitter);
+    events::publish_dispute_quorum_timeout(
+        env,
+        commitment.clone(),
+        vote_count,
+        snapshot.required_votes,
+        snapshot.deadline,
+        entry.amount_paid,
+    );
+    events::publish_escrow_refunded(
+        env,
+        entry.owner.clone(),
+        commitment.clone(),
+        entry.token.clone(),
+        entry.amount_paid,
+    );
+    hook::invoke_hooks(
+        env,
+        HookEventKind::Refund,
+        &commitment,
+        entry.owner.clone(),
+        entry.token.clone(),
+        entry.amount_paid,
+        0,
+    );
 
     Ok(())
 }
 
-/// Get dispute evidence for a given commitment and evidence hash.
-pub fn get_dispute_evidence(
-    env: &Env,
-    commitment: BytesN<32>,
-    evidence_hash: BytesN<32>,
-) -> Option<crate::types::DisputeEvidence> {
-    let commitment_bytes: Bytes = commitment.into();
-    storage::get_dispute_evidence(env, &commitment_bytes, &evidence_hash)
+// ---------------------------------------------------------------------------
+// resolve_timed_out_dispute (arbiter-unresponsive fallback, Issue #700)
+// ---------------------------------------------------------------------------
+
+/// Fallback resolution for a disputed escrow whose arbiter never resolved it
+/// before the governance-configured dispute timeout elapsed (Issue #700).
+///
+/// Callable by anyone once `now >= disputed_at + dispute_timeout_secs`. The
+/// arbiter keeps exclusive resolution authority before that deadline: this
+/// entrypoint rejects any call made earlier, so it can never be used to
+/// front-run an arbiter decision.
+///
+/// On success the escrow is refunded to `entry.owner` in full (no fee, so
+/// INV-01 zero value loss holds) and moved to the terminal `Refunded` status
+/// (INV-04 / INV-05). A second call — or any other settlement attempt — fails
+/// because the status is no longer `Disputed`.
+///
+/// # Errors
+/// - [`CommitmentNotFound`] – no escrow for the given commitment.
+/// - [`InvalidDisputeState`] – escrow is not in `Disputed` status (including
+///   an already-settled escrow), or the dispute timeout has not yet elapsed.
+/// - [`InvalidTimeout`] – the governance `dispute_timeout_secs` parameter is
+///   not configured (zero), so no deadline can be derived.
+pub fn resolve_timed_out_dispute(env: &Env, commitment: BytesN<32>) -> Result<(), QuickexError> {
+    let commitment_bytes: Bytes = commitment.clone().into();
+    let entry: EscrowEntry =
+        get_escrow(env, &commitment_bytes).ok_or(QuickexError::CommitmentNotFound)?;
+
+    // INV-05: terminal states are final — a settled escrow can never be
+    // settled a second time through this path.
+    if entry.status != EscrowStatus::Disputed {
+        return Err(QuickexError::InvalidDisputeState);
+    }
+
+    let timeout_secs = admin::get_dispute_timeout_secs(env);
+    if timeout_secs == 0 {
+        return Err(QuickexError::InvalidTimeout);
+    }
+
+    let now = env.ledger().timestamp();
+    let deadline = entry.disputed_at.saturating_add(timeout_secs);
+
+    // Arbiter retains exclusive authority until the deadline is reached.
+    if now < deadline {
+        return Err(QuickexError::InvalidDisputeState);
+    }
+
+    let elapsed = now.saturating_sub(entry.disputed_at);
+    let token_ref = entry.token.clone();
+    let owner_ref = entry.owner.clone();
+    let amount_paid = entry.amount_paid;
+
+    // Atomicity: transfer first so a failed transfer leaves the escrow
+    // `Disputed` and emits no timeout event.
+    let token_client = token::Client::new(env, &token_ref);
+    token_client.transfer(&env.current_contract_address(), &owner_ref, &amount_paid);
+
+    let mut updated = entry;
+    updated.status = EscrowStatus::Refunded;
+    put_escrow(env, &commitment_bytes, &updated);
+
+    events::publish_dispute_timed_out(
+        env,
+        commitment.clone(),
+        owner_ref.clone(),
+        amount_paid,
+        elapsed,
+    );
+    events::publish_escrow_refunded(
+        env,
+        owner_ref.clone(),
+        commitment.clone(),
+        token_ref.clone(),
+        amount_paid,
+    );
+    hook::invoke_hooks(
+        env,
+        HookEventKind::Refund,
+        &commitment,
+        owner_ref,
+        token_ref,
+        amount_paid,
+        0,
+    );
+
+    Ok(())
 }

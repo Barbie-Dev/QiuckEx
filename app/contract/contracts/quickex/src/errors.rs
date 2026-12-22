@@ -7,6 +7,10 @@ use soroban_sdk::contracterror;
 /// - 200-299: auth/admin failures
 /// - 300-399: state, escrow, and commitment violations
 /// - 900-999: internal/unexpected conditions
+// Capped at 50 cases by Soroban's spec format (`LengthExceedsMax` if
+// exceeded); near that ceiling — prefer reusing a close variant over adding
+// a new one. (Plain comment, not `///`: doc comments here are embedded in
+// the on-chain contract spec and count toward the WASM size budget.)
 #[contracterror]
 #[derive(Copy, Clone, Debug, Eq, PartialEq, PartialOrd, Ord)]
 #[repr(u32)]
@@ -14,27 +18,20 @@ pub enum QuickexError {
     // Validation failures (100-199)
     InvalidAmount = 100,
     InvalidSalt = 101,
+    /// `enable_privacy`'s `privacy_level` was not `0` or `1`.
     InvalidPrivacyLevel = 102,
-    /// An intermediate or final arithmetic result overflowed the supported range.
-    /// No wrapped value is stored or emitted; the operation is rejected.
-    Overflow = 103,
-    /// A contract address is malformed (wrong length, wrong network, or wrong
-    /// account type) and failed validation before any storage write.
-    InvalidContractAddress = 104,
-    /// An asset identifier is malformed or its metadata is unsupported.
-    InvalidAsset = 105,
+    /// Batch size exceeds the maximum allowed limit.
+    BatchSizeExceeded = 103,
     // Auth/admin failures (200-299)
     Unauthorized = 200,
     AlreadyInitialized = 201,
     InsufficientRole = 202,
-    /// Caller is not an active governance signer.
-    NotGovernanceSigner = 203,
-    /// The configured signer set or threshold is invalid.
-    InvalidGovernanceConfig = 204,
-    /// Governance has already been initialized.
-    GovernanceAlreadyInitialized = 205,
-    /// A multisig governance proposal is required for this privileged operation.
-    GovernanceRequired = 206,
+    /// No admin-transfer proposal is currently pending.
+    NoPendingAdminProposal = 203,
+    /// The proposal's timelock has not yet elapsed.
+    AdminTimelockNotElapsed = 204,
+    /// Caller does not match the address named in the pending proposal.
+    InvalidAcceptor = 205,
     // State, escrow, and commitment violations (300-399)
     ContractPaused = 300,
     PrivacyAlreadySet = 301,
@@ -77,14 +74,18 @@ pub enum QuickexError {
     AdminActionAlreadyApproved = 327,
     /// Hook contract is not allowed.
     HookNotAllowed = 322,
-    /// Maximum number of escrow extensions reached.
-    MaxExtensionsReached = 323,
-    /// Escrow extension would exceed maximum lifetime.
-    ExtensionExceedsMaxLifetime = 324,
-    /// Evidence hash is invalid or missing.
-    InvalidEvidenceHash = 325,
-    /// Evidence size exceeds maximum allowed.
-    EvidenceSizeExceeded = 326,
+    /// Escrow entry was not found in live storage; it may have been archived by
+    /// the ledger after its TTL expired.  Call `restore_archived_escrow` once
+    /// the entry has been restored on-chain, then retry the operation.
+    EscrowArchived = 323,
+    /// The requested TTL value violates the configured policy bounds
+    /// (either below the minimum or above the maximum allowed ledgers).
+    TtlOutOfBounds = 324,
+    /// Dispute-quorum config (`quorum` or `vote_ttl_secs`) violates hard bounds,
+    /// or a `deposit_multi_sig` arbiter set is unusable: empty, larger than
+    /// `MAX_ARBITERS`, containing a duplicate address, or with an
+    /// `arbiter_threshold` outside `1..=arbiters.len()`.
+    QuorumOutOfBounds = 325,
     // Stealth address errors (400-499)
     /// Derived stealth address does not match the provided one.
     StealthAddressMismatch = 400,
@@ -112,6 +113,14 @@ pub enum QuickexError {
     OraclePriceUnavailable = 601,
     /// The cached oracle price is zero or negative, which is invalid.
     OraclePriceInvalid = 602,
+    /// Fewer than the configured minimum number of fresh, non-outlier oracle
+    /// sources are available; the aggregated price cannot be trusted
+    /// (SC-W8-06). Fails closed rather than pricing on too few feeds.
+    OracleInsufficientSources = 603,
+    /// The oracle source address is already registered.
+    OracleSourceAlreadyRegistered = 604,
+    /// The oracle source address is not registered.
+    OracleSourceNotRegistered = 605,
     // Internal/unexpected conditions (900-999)
     InternalError = 900,
     InvalidTimeout = 901,
@@ -120,6 +129,8 @@ pub enum QuickexError {
     NonceAlreadyUsed = 500,
     /// The signature's valid_until timestamp has passed; signature expired.
     SignatureExpired = 501,
+    /// Maximum number of registered oracle sources reached.
+    OracleSourceLimitExceeded = 606,
 }
 
 #[cfg(test)]

@@ -1,3 +1,4 @@
+import { ETag } from '../common/interceptors/etag.interceptor';
 import { Controller, Get, UseGuards } from '@nestjs/common';
 import { ApiHeader, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
 
@@ -25,6 +26,7 @@ export class AssetListingController {
   constructor(private readonly assetListingService: AssetListingService) {}
 
   @Get('policy')
+  @ETag()
   @ApiOperation({
     summary: 'Get the published asset listing policy',
     description:

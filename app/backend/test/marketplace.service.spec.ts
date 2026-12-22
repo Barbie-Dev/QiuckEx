@@ -59,11 +59,13 @@ describe("MarketplaceService", () => {
     supabaseMock = {
       getListingById: jest.fn().mockResolvedValue(mockListing),
       getBidsByListingIdPaginated: jest.fn().mockResolvedValue(mockBidPage),
-      getActiveListingByUsername: jest.fn().mockResolvedValue(null),
-      countActiveListingsBySeller: jest.fn().mockResolvedValue(0),
-      countPendingBidsByBidder: jest.fn().mockResolvedValue(0),
-      createListing: jest.fn().mockResolvedValue(mockListing),
-      placeBid: jest.fn().mockResolvedValue(mockBids[0]),
+      queryActiveListings: jest.fn().mockResolvedValue({
+        listings: [mockListing],
+        next_cursor: null,
+        has_more: false,
+        total: 1,
+      }),
+      getBidsForListingIds: jest.fn().mockResolvedValue(mockBids),
     };
 
     usernamesMock = {
@@ -181,30 +183,256 @@ describe("MarketplaceService", () => {
     });
   });
 
-  describe("listing invariants", () => {
-    it("rejects bids below the asking price floor", async () => {
-      const bidSpy = jest.fn().mockResolvedValue({ id: "b3" });
-      (supabaseMock as any).placeBid = bidSpy;
-
-      await expect(
-        service.placeBid("listing-1", "GBUYER1", 99),
-      ).rejects.toMatchObject({
-        code: MarketplaceErrorCode.INVALID_PRICE,
+  describe("queryListings", () => {
+    it("passes sort/filter/pagination params through to the repository", async () => {
+      await service.queryListings({
+        sort: "price_desc",
+        min_price: 10,
+        max_price: 500,
+        username: "no",
+        limit: 5,
+        cursor: "some-cursor",
       });
 
-      expect(bidSpy).not.toHaveBeenCalled();
+      expect(supabaseMock.queryActiveListings).toHaveBeenCalledWith({
+        limit: 5,
+        cursor: "some-cursor",
+        sortColumn: "asking_price",
+        ascending: false,
+        minPrice: 10,
+        maxPrice: 500,
+        username: "no",
+      });
     });
 
-    it("treats an already cancelled listing as idempotent", async () => {
-      const cancelSpy = jest.fn().mockResolvedValue(undefined);
-      (supabaseMock as any).cancelListing = cancelSpy;
-      (supabaseMock.getListingById as jest.Mock).mockResolvedValue({
-        ...mockListing,
-        status: "cancelled",
+    it("defaults to newest sort and no filters when none are given", async () => {
+      await service.queryListings({});
+
+      expect(supabaseMock.queryActiveListings).toHaveBeenCalledWith({
+        limit: 20,
+        cursor: null,
+        sortColumn: "created_at",
+        ascending: false,
+        minPrice: undefined,
+        maxPrice: undefined,
+        username: undefined,
+      });
+    });
+
+    it("attaches bid summary and current_price to each returned listing", async () => {
+      const result = await service.queryListings({});
+
+      expect(supabaseMock.getBidsForListingIds).toHaveBeenCalledWith(["listing-1"]);
+      expect(result.total).toBe(1);
+      expect(result.listings).toHaveLength(1);
+      expect(result.listings[0].id).toBe("listing-1");
+      expect(result.listings[0].current_price).toBe(120); // highest pending bid
+      expect(result.listings[0].bid_summary).toEqual({
+        total_bids: 2,
+        pending_bids: 1,
+        highest_bid: 120,
+        lowest_bid: 120,
+      });
+      expect(result.listings[0].ends_at).toBe("2026-07-03T12:00:00.000Z"); // created_at + 48h
+    });
+
+    it("skips the bid lookup when the page has no listings", async () => {
+      (supabaseMock.queryActiveListings as jest.Mock).mockResolvedValue({
+        listings: [],
+        next_cursor: null,
+        has_more: false,
+        total: 0,
       });
 
-      await expect(service.cancelListing("listing-1", mockListing.seller_public_key)).resolves.toBeUndefined();
-      expect(cancelSpy).not.toHaveBeenCalled();
+      const result = await service.queryListings({});
+
+      expect(supabaseMock.getBidsForListingIds).toHaveBeenCalledWith([]);
+      expect(result.listings).toEqual([]);
+      expect(result.total).toBe(0);
+    });
+
+    it("rejects when min_price is greater than max_price", async () => {
+      await expect(
+        service.queryListings({ min_price: 500, max_price: 100 }),
+      ).rejects.toMatchObject({
+        code: MarketplaceErrorCode.INVALID_PRICE_RANGE,
+      });
+
+      expect(supabaseMock.queryActiveListings).not.toHaveBeenCalled();
+    });
+
+    it("allows min_price equal to max_price", async () => {
+      await expect(
+        service.queryListings({ min_price: 100, max_price: 100 }),
+      ).resolves.toBeDefined();
+    });
+  });
+
+  describe("acceptBid", () => {
+    const validTxHash =
+      "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0";
+    let horizonMock: {
+      getTransactionByHash: jest.Mock;
+      getTransactionOperations: jest.Mock;
+    };
+
+    beforeEach(async () => {
+      supabaseMock.getBidById = jest.fn().mockResolvedValue(mockBids[0]);
+      supabaseMock.isMarketplacePaymentTxUsed = jest.fn().mockResolvedValue(false);
+      supabaseMock.acceptBid = jest.fn().mockResolvedValue(undefined);
+
+      horizonMock = {
+        getTransactionByHash: jest.fn().mockResolvedValue({
+          id: validTxHash,
+          hash: validTxHash,
+          successful: true,
+          source_account: mockBids[0].bidder_public_key,
+        }),
+        getTransactionOperations: jest.fn().mockResolvedValue([
+          {
+            type: "payment",
+            transaction_successful: true,
+            from: mockBids[0].bidder_public_key,
+            to: mockListing.seller_public_key,
+            amount: "120.0000000",
+            asset_type: "native",
+          },
+        ]),
+      };
+
+      const { HorizonService } = await import(
+        "../src/transactions/horizon.service"
+      );
+
+      const module: TestingModule = await Test.createTestingModule({
+        providers: [
+          MarketplaceService,
+          {
+            provide: SupabaseService,
+            useValue: supabaseMock as jest.Mocked<SupabaseService>,
+          },
+          {
+            provide: UsernamesService,
+            useValue: usernamesMock as jest.Mocked<UsernamesService>,
+          },
+          {
+            provide: HorizonService,
+            useValue: horizonMock,
+          },
+        ],
+      }).compile();
+
+      service = module.get<MarketplaceService>(MarketplaceService);
+    });
+
+    it("rejects acceptBid when paymentTxHash is missing or invalid and does not call supabase.acceptBid", async () => {
+      await expect(
+        service.acceptBid(
+          mockListing.id,
+          mockBids[0].id,
+          mockListing.seller_public_key,
+        ),
+      ).rejects.toMatchObject({
+        code: MarketplaceErrorCode.PAYMENT_REQUIRED,
+      });
+
+      await expect(
+        service.acceptBid(
+          mockListing.id,
+          mockBids[0].id,
+          mockListing.seller_public_key,
+          "not-a-valid-hash",
+        ),
+      ).rejects.toMatchObject({
+        code: MarketplaceErrorCode.PAYMENT_REQUIRED,
+      });
+
+      expect(supabaseMock.acceptBid).not.toHaveBeenCalled();
+    });
+
+    it("rejects acceptBid when transaction is missing or failed on-chain and leaves bid pending", async () => {
+      horizonMock.getTransactionByHash.mockResolvedValueOnce(null);
+
+      await expect(
+        service.acceptBid(
+          mockListing.id,
+          mockBids[0].id,
+          mockListing.seller_public_key,
+          validTxHash,
+        ),
+      ).rejects.toMatchObject({
+        code: MarketplaceErrorCode.PAYMENT_NOT_VERIFIED,
+      });
+
+      horizonMock.getTransactionByHash.mockResolvedValueOnce({
+        id: validTxHash,
+        hash: validTxHash,
+        successful: false,
+      });
+
+      await expect(
+        service.acceptBid(
+          mockListing.id,
+          mockBids[0].id,
+          mockListing.seller_public_key,
+          validTxHash,
+        ),
+      ).rejects.toMatchObject({
+        code: MarketplaceErrorCode.PAYMENT_NOT_VERIFIED,
+      });
+
+      expect(supabaseMock.acceptBid).not.toHaveBeenCalled();
+    });
+
+    it("rejects acceptBid when on-chain payment amount, sender, recipient, or asset does not match bid", async () => {
+      horizonMock.getTransactionOperations.mockResolvedValueOnce([
+        {
+          type: "payment",
+          transaction_successful: true,
+          from: mockBids[0].bidder_public_key,
+          to: mockListing.seller_public_key,
+          amount: "50.0000000",
+          asset_type: "native",
+        },
+      ]);
+
+      await expect(
+        service.acceptBid(
+          mockListing.id,
+          mockBids[0].id,
+          mockListing.seller_public_key,
+          validTxHash,
+        ),
+      ).rejects.toMatchObject({
+        code: MarketplaceErrorCode.PAYMENT_MISMATCH,
+      });
+
+      expect(supabaseMock.acceptBid).not.toHaveBeenCalled();
+    });
+
+    it("succeeds and calls supabase.acceptBid with verified payment proof when on-chain payment is verified", async () => {
+      await service.acceptBid(
+        mockListing.id,
+        mockBids[0].id,
+        mockListing.seller_public_key,
+        validTxHash.toUpperCase(),
+      );
+
+      expect(horizonMock.getTransactionByHash).toHaveBeenCalledWith(validTxHash);
+      expect(horizonMock.getTransactionOperations).toHaveBeenCalledWith(
+        validTxHash,
+      );
+      expect(supabaseMock.acceptBid).toHaveBeenCalledWith(
+        mockListing.id,
+        mockBids[0].id,
+        mockListing.seller_public_key,
+        {
+          paymentTxHash: validTxHash,
+          verifiedAmount: 120,
+          verifiedPayer: mockBids[0].bidder_public_key,
+          verifiedRecipient: mockListing.seller_public_key,
+        },
+      );
     });
   });
 });

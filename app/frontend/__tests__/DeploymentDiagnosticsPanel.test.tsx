@@ -1,5 +1,6 @@
+// @vitest-environment jsdom
 import { beforeEach, afterEach, describe, expect, it, vi } from "vitest";
-import { render, screen, fireEvent } from "@testing-library/react";
+import { render, screen, fireEvent, act } from "@testing-library/react";
 import { DeploymentDiagnosticsPanel } from "@/components/DeploymentDiagnosticsPanel";
 
 // ---------------------------------------------------------------------------
@@ -126,7 +127,9 @@ describe("DeploymentDiagnosticsPanel", () => {
     render(<DeploymentDiagnosticsPanel />);
 
     const branchCopyBtn = screen.getByRole("button", { name: /copy branch/i });
-    fireEvent.click(branchCopyBtn);
+    await act(async () => {
+      fireEvent.click(branchCopyBtn);
+    });
 
     expect(writeTextMock).toHaveBeenCalledWith("my-branch");
   });
@@ -141,15 +144,27 @@ describe("DeploymentDiagnosticsPanel", () => {
     render(<DeploymentDiagnosticsPanel />);
 
     const apiCopyBtn = screen.getByRole("button", { name: /copy api url/i });
-    fireEvent.click(apiCopyBtn);
+
+    // Click and flush the clipboard.writeText promise so the .then() callback
+    // runs and React state (copyStates[key] = "copied") is applied.
+    await act(async () => {
+      fireEvent.click(apiCopyBtn);
+      // Let the resolved promise microtask queue drain so .then() fires.
+      await Promise.resolve();
+    });
 
     expect(apiCopyBtn.textContent).toBe("✓");
 
-    vi.advanceTimersByTime(2001);
+    // Advance fake timers past the 2000 ms revert timeout and flush the
+    // resulting state update through act() so React re-renders.
+    await act(async () => {
+      vi.advanceTimersByTime(2001);
+    });
+
     expect(apiCopyBtn.textContent).toBe("⧉");
   });
 
-  it("copies all rows when 'Copy all' is clicked", () => {
+  it("copies all rows when 'Copy all' is clicked", async () => {
     setEnv({
       NEXT_PUBLIC_STELLAR_NETWORK: "testnet",
       NEXT_PUBLIC_VERCEL_ENV: "preview",
@@ -160,7 +175,9 @@ describe("DeploymentDiagnosticsPanel", () => {
     render(<DeploymentDiagnosticsPanel />);
 
     const copyAllBtn = screen.getByRole("button", { name: /copy all diagnostics/i });
-    fireEvent.click(copyAllBtn);
+    await act(async () => {
+      fireEvent.click(copyAllBtn);
+    });
 
     expect(writeTextMock).toHaveBeenCalledTimes(1);
     const copied: string = writeTextMock.mock.calls[0][0];
