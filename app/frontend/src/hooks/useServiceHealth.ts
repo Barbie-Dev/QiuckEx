@@ -72,26 +72,39 @@ function readHealthCheck(
   return normalizeDependencyStatus(check.status);
 }
 
-function parseDataFreshness(header: string | null | undefined): DataFreshness {
-  if (!header) return "unknown";
-  const value = header.trim().toLowerCase();
-  if (!value) return "unknown";
-  if (
-    value.includes("stale") ||
-    value.includes("lag") ||
-    value.includes("degraded") ||
-    value.includes("delayed")
-  ) {
-    return "stale";
+function parseDataFreshness(
+  header: string | null | undefined,
+  lagHeader?: string | null,
+): DataFreshness {
+  const value = header?.trim().toLowerCase() ?? "";
+  if (value) {
+    // The backend interceptor sends `live|stale`.
+    if (
+      value === "stale" ||
+      value.includes("stale") ||
+      value.includes("lag") ||
+      value.includes("degraded") ||
+      value.includes("delayed")
+    ) {
+      return "stale";
+    }
+    if (
+      value === "live" ||
+      value.includes("fresh") ||
+      value.includes("current") ||
+      value === "ok" ||
+      value === "healthy"
+    ) {
+      return "fresh";
+    }
   }
-  if (
-    value.includes("fresh") ||
-    value.includes("current") ||
-    value === "ok" ||
-    value === "healthy"
-  ) {
-    return "fresh";
+
+  // `X-QuickEx-Indexer-Lag-Ledgers` is only sent while the indexer is stale.
+  if (lagHeader) {
+    const ledgers = Number(lagHeader.trim());
+    if (Number.isFinite(ledgers) && ledgers > 0) return "stale";
   }
+
   return "unknown";
 }
 
@@ -211,7 +224,12 @@ async function fetchServiceHealthSummary(
     try {
       const response = await fetch(`${apiBase}/health`, requestInit);
       if (response.ok) {
-        freshness = readHeader(response, "x-quickex-data-freshness");
+        const parsedFreshness = parseDataFreshness(
+          readHeader(response, "x-quickex-data-freshness"),
+          readHeader(response, "x-quickex-indexer-lag-ledgers"),
+        );
+        freshness =
+          parsedFreshness === "unknown" ? null : parsedFreshness;
         healthPayload = await response.json().catch(() => null);
       }
     } catch {

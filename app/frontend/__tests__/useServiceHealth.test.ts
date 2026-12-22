@@ -51,18 +51,20 @@ describe("sanitizeHealthSummary", () => {
     expect(JSON.stringify(summary)).not.toContain("secret");
   });
 
-  it("maps the data freshness header to a stale indexer state", () => {
-    const summary = sanitizeHealthSummary(
-      {
-        status: "healthy",
-        checks: { horizon: { status: "healthy" }, soroban_rpc: { status: "healthy" } },
-      },
-      "stale",
-    );
+  it("maps the data freshness header values live and stale", () => {
+    const payload = {
+      status: "healthy",
+      checks: { horizon: { status: "healthy" }, soroban_rpc: { status: "healthy" } },
+    };
 
-    expect(summary.dataFreshness).toBe("stale");
-    expect(summary.indexer).toBe("degraded");
-    expect(summary.overall).toBe("degraded");
+    const live = sanitizeHealthSummary(payload, "live");
+    expect(live.dataFreshness).toBe("fresh");
+    expect(live.overall).toBe("healthy");
+
+    const stale = sanitizeHealthSummary(payload, "stale");
+    expect(stale.dataFreshness).toBe("stale");
+    expect(stale.indexer).toBe("degraded");
+    expect(stale.overall).toBe("degraded");
   });
 
   it("reports an unavailable backend when health data is missing", () => {
@@ -133,7 +135,7 @@ describe("useServiceHealth", () => {
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/health")) {
-        return mockResponse(healthPayload, { "x-quickex-data-freshness": "stale" });
+        return mockResponse(healthPayload, { "x-quickex-data-freshness": "live" });
       }
       return Promise.reject(new Error(`Unexpected URL: ${url}`));
     });
@@ -146,7 +148,7 @@ describe("useServiceHealth", () => {
 
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/health$/);
-    expect(result.current.summary?.dataFreshness).toBe("stale");
+    expect(result.current.summary?.dataFreshness).toBe("fresh");
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(HEALTH_POLL_INTERVAL_MS);
@@ -155,5 +157,20 @@ describe("useServiceHealth", () => {
     expect(fetchMock).toHaveBeenCalledTimes(2);
     expect(fetchMock.mock.calls.every(([url]) => String(url).endsWith("/health"))).toBe(true);
     unmount();
+  });
+
+  it("treats an indexer lag header as stale even without a freshness header", async () => {
+    const fetchMock = vi.fn(() =>
+      mockResponse(healthPayload, { "x-quickex-indexer-lag-ledgers": "12" }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    const { result } = renderHook(() => useServiceHealth());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+
+    expect(result.current.summary?.dataFreshness).toBe("stale");
+    expect(result.current.summary?.indexer).toBe("degraded");
   });
 });
