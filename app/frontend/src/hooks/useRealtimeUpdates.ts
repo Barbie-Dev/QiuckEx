@@ -32,7 +32,6 @@ class MockWebSocket {
   connect() {
     this.isConnected = true;
     this.reconnectBackoffMs = 1000;
-    console.log('🔌 Connected to marketplace WebSocket');
 
     if (this.intervalId) {
       clearInterval(this.intervalId);
@@ -55,7 +54,6 @@ class MockWebSocket {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    console.log('🔌 Disconnected from marketplace WebSocket');
     this.scheduleReconnect();
   }
 

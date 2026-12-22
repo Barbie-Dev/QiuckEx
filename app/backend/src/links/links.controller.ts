@@ -8,6 +8,7 @@ import {
   ConflictException,
   Headers,
   UseGuards,
+  UseInterceptors,
 } from "@nestjs/common";
 import {
   ApiTags,
@@ -24,6 +25,11 @@ import {
 import { LinkMetadataRequestDto, LinkMetadataResponseDto } from "../dto";
 import { LinkValidationError } from "./errors";
 import { ApiKeyGuard } from "../auth/guards/api-key.guard";
+import { RateLimitTier } from "../auth/decorators/rate-limit-group.decorator";
+import {
+  IdempotencyInterceptor,
+  IDEMPOTENCY_KEY_HEADER,
+} from "../common/idempotency/idempotency.interceptor";
 
 @ApiTags("links")
 @ApiHeader({
@@ -33,12 +39,13 @@ import { ApiKeyGuard } from "../auth/guards/api-key.guard";
   required: false,
 })
 @ApiHeader({
-  name: "Idempotency-Key",
+  name: IDEMPOTENCY_KEY_HEADER,
   description:
-    "Optional 16-128 character url-safe key. Concurrent or repeated requests with the same key and payload share one generation and replay the original response for five minutes.",
+    "Optional. Supply a unique key to make this mutation idempotent: retries with the same key and body return the original response; reuse with a different body is rejected.",
   required: false,
 })
 @UseGuards(ApiKeyGuard)
+@UseInterceptors(IdempotencyInterceptor)
 @Controller("links")
 export class LinksController {
   constructor(
@@ -47,6 +54,7 @@ export class LinksController {
   ) {}
 
   @Post("metadata")
+  @RateLimitTier("mutation")
   @HttpCode(HttpStatus.OK)
   @ApiOperation({
     summary: "Generate canonical link metadata",

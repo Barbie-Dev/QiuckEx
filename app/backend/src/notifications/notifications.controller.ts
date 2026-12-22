@@ -1,90 +1,40 @@
-import {
-  Body,
-  Controller,
-  ForbiddenException,
-  Get,
-  Param,
-  Post,
-  Query,
-  Req,
-  ServiceUnavailableException,
-  UnauthorizedException,
-} from "@nestjs/common";
+import { Body, Controller, Get, Param, Post, Query, Req } from "@nestjs/common";
+import { ApiOkResponse, ApiOperation, ApiQuery, ApiTags } from "@nestjs/swagger";
+import { Request } from "express";
 import { InAppNotificationRepository } from "./in-app-notification.repository";
 import { MarkManyReadDto } from "./dto/mark-many-read.dto";
-import { InAppNotificationQueryDto } from "./dto/in-app-notification-query.dto";
-import type { InAppNotification } from "./entities/in-app-notification.entity";
+import { InAppNotificationResponseDto } from "./dto/in-app-notification-response.dto";
+import { RateLimitTier } from "../auth/decorators/rate-limit-group.decorator";
 
-export interface InAppNotificationListResponse {
-  data: InAppNotification[];
-  pagination: {
-    page: number;
-    limit: number;
-    total: number;
-    has_more: boolean;
-  };
+interface AuthenticatedRequest extends Request {
+  user: { publicKey: string };
 }
 
+@ApiTags("notifications")
 @Controller("notifications")
 export class NotificationsController {
   constructor(private readonly inAppRepo: InAppNotificationRepository) {}
 
   @Get("in-app")
+  @RateLimitTier("public-read")
+  @ApiOperation({ summary: "Get in-app notifications for the authenticated user" })
+  @ApiQuery({ name: "page", required: false, type: Number, example: 1 })
+  @ApiQuery({ name: "limit", required: false, type: Number, example: 20 })
+  @ApiOkResponse({
+    description: "Array of in-app notifications",
+    type: [InAppNotificationResponseDto],
+  })
   async getInApp(
-    @Req() req,
-    @Query() query: InAppNotificationQueryDto,
-  ): Promise<InAppNotificationListResponse> {
-    const publicKey = req.user?.publicKey ?? query.publicKey;
-    if (!publicKey) {
-      throw new UnauthorizedException({
-        code: "NOTIFICATION_UNAUTHORIZED",
-        message: "A wallet public key is required",
-      });
-    }
-    if (req.user?.publicKey && query.publicKey !== req.user.publicKey) {
-      throw new ForbiddenException({
-        code: "NOTIFICATION_UNAUTHORIZED",
-        message: "The requested wallet does not match the authenticated wallet",
-      });
-    }
-
-    let result: Awaited<
-      ReturnType<InAppNotificationRepository["findByUser"]>
-    >;
-    try {
-      result = await this.inAppRepo.findByUser(
-        publicKey,
-        query.page,
-        query.limit,
-      );
-    } catch {
-      throw new ServiceUnavailableException({
-        code: "NOTIFICATIONS_UNAVAILABLE",
-        message: "Notifications are temporarily unavailable",
-      });
-    }
-    if (result.error) {
-      throw new ServiceUnavailableException({
-        code: "NOTIFICATIONS_UNAVAILABLE",
-        message: "Notifications are temporarily unavailable",
-      });
-    }
-
-    const data = result.data ?? [];
-    const total = result.count ?? data.length;
-    return {
-      data,
-      pagination: {
-        page: query.page,
-        limit: query.limit,
-        total,
-        has_more: query.page * query.limit < total,
-      },
-    };
+    @Req() req: AuthenticatedRequest,
+    @Query("page") page = 1,
+    @Query("limit") limit = 20,
+  ): Promise<InAppNotificationResponseDto[]> {
+    return this.inAppRepo.findByUser(req.user.publicKey, page, limit);
   }
 
   @Post("in-app/:id/read")
-  async markRead(@Req() req, @Param("id") id: string) {
+  @RateLimitTier("mutation")
+  async markRead(@Req() req: AuthenticatedRequest, @Param("id") id: string) {
     await this.inAppRepo.markAsRead(req.user.publicKey, id);
 
     const unreadCount = await this.inAppRepo.getUnreadCount(req.user.publicKey);
@@ -97,7 +47,8 @@ export class NotificationsController {
   }
 
   @Post("in-app/read")
-  async markManyRead(@Req() req, @Body() body: MarkManyReadDto) {
+  @RateLimitTier("mutation")
+  async markManyRead(@Req() req: AuthenticatedRequest, @Body() body: MarkManyReadDto) {
     await this.inAppRepo.markManyAsRead(req.user.publicKey, body.ids);
 
     const unreadCount = await this.inAppRepo.getUnreadCount(req.user.publicKey);
@@ -110,7 +61,8 @@ export class NotificationsController {
   }
 
   @Post("in-app/read-all")
-  async markAll(@Req() req) {
+  @RateLimitTier("mutation")
+  async markAll(@Req() req: AuthenticatedRequest) {
     await this.inAppRepo.markAllAsRead(req.user.publicKey);
 
     const unreadCount = await this.inAppRepo.getUnreadCount(req.user.publicKey);

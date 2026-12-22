@@ -1,3 +1,4 @@
+import { ETag } from "../common/interceptors/etag.interceptor";
 import {
   Body,
   Controller,
@@ -21,8 +22,6 @@ import {
   ApiResponse,
   ApiTags,
 } from "@nestjs/swagger";
-import { EventEmitter2 } from "@nestjs/event-emitter";
-
 import {
   CreateUsernameDto,
   ClaimUsernameDto,
@@ -44,6 +43,7 @@ import {
   RevokeKeyRotationDto,
 } from "../dto";
 import { UsernamesService } from "./usernames.service";
+import { RateLimitTier } from "../auth/decorators/rate-limit-group.decorator";
 import {
   UsernameConflictError,
   UsernameLimitExceededError,
@@ -60,7 +60,6 @@ import {
 export class UsernamesController {
   constructor(
     private readonly usernamesService: UsernamesService,
-    private readonly eventEmitter: EventEmitter2,
   ) {}
 
   @Post("claim")
@@ -108,6 +107,7 @@ export class UsernamesController {
   }
 
   @Post()
+  @RateLimitTier("mutation")
   @Throttle({ default: { limit: 10, ttl: 60000 } }) // 10 requests per minute
   @ApiOperation({
     summary: "Create a new username",
@@ -169,16 +169,14 @@ export class UsernamesController {
       throw err;
     }
 
-    this.eventEmitter.emit("username.claimed", {
-      username: body.username,
-      publicKey: body.publicKey,
-      timestamp: new Date().toISOString(),
-    });
-
+    // The `username.claimed` event is now written to the transactional outbox
+    // inside the claim transaction and dispatched at-least-once by the outbox
+    // dispatcher, guaranteeing delivery even if this process dies before emit.
     return { ok: true };
   }
 
   @Get()
+  @RateLimitTier("public-read")
   @ApiOperation({
     summary: "List usernames for a wallet",
     description:
@@ -262,9 +260,12 @@ export class UsernamesController {
       });
     }
     if (result.status === "conflict") {
+      // Stable 409 payload: the authoritative version lets the client reconcile
+      // and retry from the latest state (INV-21).
       throw new ConflictException({
-        code: "PROFILE_CONFLICT",
+        code: "PROFILE_VERSION_CONFLICT",
         message: "Profile changed since it was loaded",
+        version: result.currentVersion,
       });
     }
     if (result.status === "malformed") {
@@ -283,6 +284,7 @@ export class UsernamesController {
   }
 
   @Get("search")
+  @RateLimitTier("search")
   @Throttle({ default: { limit: 20, ttl: 60000 } }) // 20 requests per minute
   @ApiOperation({
     summary: "Search public profiles",
@@ -350,6 +352,7 @@ export class UsernamesController {
   }
 
   @Get("trending")
+  @RateLimitTier("search")
   @Throttle({ default: { limit: 10, ttl: 60000 } }) // 10 requests per minute
   @ApiOperation({
     summary: "Get trending creators",
@@ -413,6 +416,7 @@ export class UsernamesController {
   }
 
   @Get("recently-active")
+  @RateLimitTier("search")
   @Throttle({ default: { limit: 10, ttl: 60000 } }) // 10 requests per minute
   @ApiOperation({
     summary: "Get recently active users",
@@ -476,6 +480,7 @@ export class UsernamesController {
   }
 
   @Get("featured")
+  @RateLimitTier("search")
   @Throttle({ default: { limit: 10, ttl: 60000 } }) // 10 requests per minute
   @ApiOperation({
     summary: "Get featured creators",
@@ -530,6 +535,7 @@ export class UsernamesController {
   }
 
   @Post("toggle-public")
+  @RateLimitTier("mutation")
   @Throttle({ default: { limit: 10, ttl: 60000 } })
   @ApiOperation({
     summary: "Toggle public profile visibility",
@@ -594,10 +600,14 @@ export class UsernamesController {
   // controller. The discovery routes above (search, trending, recently-active,
   // featured) would otherwise be shadowed by ":username".
   @Get(":username")
+  @RateLimitTier("public-read")
+  @ETag()
   @ApiOperation({
     summary: "Get profile by username",
     description: "Returns profile details for a given username. " +
-      "If the profile is private, returns a privacy-aware response.",
+      "If the profile is private, returns a privacy-aware response. " +
+      "Public profiles include the owner's presentation fields (colour, avatar, " +
+      "bio and social handles) so the profile card can be rendered.",
   })
   @ApiResponse({
     status: 200,
@@ -619,23 +629,24 @@ export class UsernamesController {
     @Param("username") username: string,
   ) {
     try {
-      const profile = await this.usernamesService.getProfileByUsername(username);
-      if (!profile.is_public) {
-        return {
-          username: profile.username,
-          isPublic: false,
-          visibility: profile.visibility,
-        };
+      const publicProfile = await this.usernamesService.getPublicProfile(username);
+      if (!publicProfile) {
+        // Distinguish "not found" from "private" by checking existence
+        // without the visibility filter.
+        const exists = await this.usernamesService.getProfileByUsername(username);
+        if (!exists.is_public) {
+          return {
+            username: exists.username,
+            isPublic: false,
+          };
+        }
+        // Should not happen: getPublicProfile returned null but profile is public
+        throw new NotFoundException({
+          code: UsernameErrorCode.NOT_FOUND,
+          message: "Username not found",
+        });
       }
-      return {
-        id: profile.id,
-        username: profile.username,
-        publicKey: profile.public_key,
-        isPublic: true,
-        visibility: profile.visibility,
-        lastActiveAt: profile.last_active_at || profile.created_at,
-        createdAt: profile.created_at,
-      };
+      return publicProfile;
     } catch (err) {
       if (err instanceof UsernameValidationError) {
         if (err.code === UsernameErrorCode.NOT_FOUND) {

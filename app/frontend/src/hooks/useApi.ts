@@ -2,6 +2,7 @@
 
 import { useCallback, useRef, useState } from "react";
 import { createSubmissionGuard } from "@/lib/submissionGuard";
+import { logError } from "@/lib/logger";
 
 export function useApi<T>() {
   const [data, setData] = useState<T | null>(null);
@@ -52,7 +53,7 @@ export function useApi<T>() {
           ? err.message
           : "Something went wrong. Please try again.";
       setError(msg);
-      console.error(err);
+      logError(err);
       return undefined;
     } finally {
       setLoading(false);

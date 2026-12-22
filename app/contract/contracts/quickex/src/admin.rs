@@ -1,14 +1,15 @@
 use crate::errors::QuickexError;
 use crate::events::{
-    publish_admin_changed, publish_contract_initialized, publish_contract_migrated,
-    publish_contract_paused, publish_contract_upgraded, publish_fee_collector_rotated,
-    publish_per_asset_fee_set, publish_upgrade_completed, publish_upgrade_started,
+    publish_admin_changed, publish_admin_transfer_accepted, publish_admin_transfer_cancelled,
+    publish_admin_transfer_proposed, publish_contract_initialized, publish_contract_migrated,
+    publish_fee_collector_rotated, publish_fee_withdrawn, publish_per_asset_fee_set,
+    publish_upgrade_completed, publish_upgrade_started,
 };
 use crate::fee;
 use crate::fee_router;
 use crate::storage;
-use crate::types::{FeeConfig, PerAssetFeeConfig, Role, TtlExtensionFeeConfig};
-use soroban_sdk::{Address, BytesN, Env, Symbol, Vec};
+use crate::types::{FeeConfig, PendingAdminProposal, PerAssetFeeConfig, Role};
+use soroban_sdk::{token, Address, Env, Vec};
 
 /// Initialize the contract with an admin address.
 ///
@@ -318,14 +319,69 @@ pub fn revoke_role(
     Ok(())
 }
 
-/// Set a new primary admin address (**Admin only**).
-pub fn set_admin(env: &Env, caller: Address, new_admin: Address) -> Result<(), QuickexError> {
+// ─────────────────────────────────────────────────────────────────────────
+// Timelocked Two-Step Admin Transfer (Issue #870)
+// ─────────────────────────────────────────────────────────────────────────
+//
+// The contract previously exposed an instant, single-call `set_admin` that
+// let a compromised admin key hand over control immediately and
+// irreversibly, with no window for anyone to notice or intervene. That
+// entrypoint has been removed. Admin transfer now ALWAYS goes through this
+// propose -> (wait out the timelock) -> accept flow, with cancellation
+// available to the current admin at any point before acceptance. There is
+// no faster path left that bypasses the delay.
+
+/// Propose a new admin, subject to a caller-chosen timelock (**Admin only**).
+///
+/// `delay_secs` must be at least [`storage::MIN_ADMIN_TRANSFER_DELAY`]; shorter
+/// values are rejected so the timelock can't be trivially bypassed. Overwrites
+/// any existing pending proposal. Emits `AdminTransferProposed`.
+pub fn propose_admin_transfer(
+    env: &Env,
+    caller: Address,
+    new_admin: Address,
+    delay_secs: u64,
+) -> Result<(), QuickexError> {
     require_admin(env, &caller)?;
 
-    let old_admin = storage::get_admin(env).unwrap();
-    if get_admin_threshold(env) > 1 && !get_admin_signers(env).contains(&new_admin) {
-        return Err(QuickexError::InsufficientRole);
+    if delay_secs < storage::MIN_ADMIN_TRANSFER_DELAY {
+        return Err(QuickexError::InvalidTimeout);
     }
+
+    let eligible_at = env.ledger().timestamp().saturating_add(delay_secs);
+    let proposal = PendingAdminProposal {
+        proposed_admin: new_admin.clone(),
+        proposed_by: caller.clone(),
+        eligible_at,
+    };
+    storage::set_pending_admin_proposal(env, &proposal);
+
+    publish_admin_transfer_proposed(env, caller, new_admin, eligible_at);
+    Ok(())
+}
+
+/// Accept a pending admin-transfer proposal once its timelock has elapsed.
+///
+/// Must be called by the exact address named in the proposal. Performs the
+/// admin/role handover in a single atomic step and clears the proposal.
+/// Emits `AdminTransferAccepted`.
+pub fn accept_admin_transfer(env: &Env, caller: Address) -> Result<(), QuickexError> {
+    caller.require_auth();
+
+    let proposal =
+        storage::get_pending_admin_proposal(env).ok_or(QuickexError::NoPendingAdminProposal)?;
+
+    if proposal.proposed_admin != caller {
+        return Err(QuickexError::InvalidAcceptor);
+    }
+
+    if env.ledger().timestamp() < proposal.eligible_at {
+        return Err(QuickexError::AdminTimelockNotElapsed);
+    }
+
+    let old_admin = storage::get_admin(env).ok_or(QuickexError::Unauthorized)?;
+    let new_admin = proposal.proposed_admin;
+
     storage::set_admin(env, &new_admin);
 
     // A multisig signer remains an Admin when the primary signer changes.
@@ -347,29 +403,35 @@ pub fn set_admin(env: &Env, caller: Address, new_admin: Address) -> Result<(), Q
         storage::set_roles(env, &new_admin, &roles);
     }
 
+    storage::clear_pending_admin_proposal(env);
+
+    publish_admin_transfer_accepted(env, old_admin.clone(), new_admin.clone());
+    // Also emit the general AdminChanged event so existing indexers built
+    // around `set_admin` keep working for this path too.
     publish_admin_changed(env, old_admin, new_admin);
     Ok(())
 }
 
-/// Set the paused state (**Admin or Operator only**).
-#[allow(dead_code)]
-pub fn set_paused(
-    env: &Env,
-    caller: Address,
-    new_state: bool,
-    reason: u32,
-) -> Result<(), QuickexError> {
-    require_any_role(env, &caller, &[Role::Admin, Role::Operator])?;
+/// Cancel a pending admin-transfer proposal (**current Admin only**).
+///
+/// Any admin may cancel, not just the original proposer — this matters if
+/// role membership changed since the proposal was made. Emits
+/// `AdminTransferCancelled`.
+pub fn cancel_admin_transfer(env: &Env, caller: Address) -> Result<(), QuickexError> {
+    require_admin(env, &caller)?;
 
-    storage::set_paused(env, new_state, reason);
-    publish_contract_paused(env, caller.clone(), new_state, reason);
+    let proposal =
+        storage::get_pending_admin_proposal(env).ok_or(QuickexError::NoPendingAdminProposal)?;
 
-    if new_state {
-        crate::events::publish_pause_enabled(env, caller, true, 0, reason);
-    } else {
-        crate::events::publish_pause_disabled(env, caller, true, 0, reason);
-    }
+    storage::clear_pending_admin_proposal(env);
+
+    publish_admin_transfer_cancelled(env, caller, proposal.proposed_admin);
     Ok(())
+}
+
+/// Get the currently pending admin-transfer proposal, if any.
+pub fn get_pending_admin_transfer(env: &Env) -> Option<PendingAdminProposal> {
+    storage::get_pending_admin_proposal(env)
 }
 
 /// Check if the contract is paused.
@@ -475,25 +537,15 @@ pub fn migrate_schema(env: &Env, caller: &Address) -> Result<u32, QuickexError> 
         return Err(QuickexError::InvalidContractVersion);
     }
 
-    if let Some(pending_target) = storage::get_pending_upgrade_version(env) {
-        if pending_target > storage::SCHEMA_VERSION
-            || (from_version < pending_target && pending_target != from_version.saturating_add(1))
-        {
-            return Err(QuickexError::InvalidContractVersion);
-        }
-    }
-
-    let mut version = from_version;
-    while version < storage::SCHEMA_VERSION {
-        let next_version = version
-            .checked_add(1)
-            .ok_or(QuickexError::InvalidContractVersion)?;
-        validate_schema_version(version, next_version)?;
-        version = match version {
-            storage::LEGACY_SCHEMA_VERSION => migrate_v0_to_v1(env)?,
-            _ => return Err(QuickexError::InvalidContractVersion),
-        };
-    }
+    // SC-W8-10 (Issue #871): apply every registered step from `from_version`
+    // up to `CURRENT_CONTRACT_VERSION`, in order, via the versioned
+    // migration registry. `?` propagates a mid-chain step failure as-is —
+    // Soroban rolls back every write this invocation made (including any
+    // earlier steps that already ran), so state is left at `from_version`,
+    // never partially migrated. See `migration.rs` for the registry and
+    // `upgrade_harness_failed_migration_leaves_version_at_prior_value` in
+    // `upgrade_test.rs` for the end-to-end proof.
+    let version = crate::migration::run(env, from_version, storage::CURRENT_CONTRACT_VERSION)?;
 
     // Ensure both ContractVersion and SchemaVersion keys are synchronized.
     storage::set_schema_version(env, version);
@@ -508,48 +560,6 @@ pub fn migrate_schema(env: &Env, caller: &Address) -> Result<u32, QuickexError> 
     }
 
     Ok(version)
-}
-
-pub fn migrate(env: &Env, caller: &Address) -> Result<u32, QuickexError> {
-    migrate_schema(env, caller)
-}
-
-fn migrate_v0_to_v1(env: &Env) -> Result<u32, QuickexError> {
-    let admin = storage::get_admin(env).ok_or(QuickexError::Unauthorized)?;
-
-    // Ensure Admin role is seeded for the primary admin.
-    let mut roles = storage::get_roles(env, &admin);
-    if !roles.contains(Role::Admin) {
-        roles.push_back(Role::Admin);
-        storage::set_roles(env, &admin, &roles);
-    }
-
-    // Seed default multisig metadata if absent in v0 storage.
-    if storage::get_admin_signers(env).is_none() {
-        let mut signers = Vec::new(env);
-        signers.push_back(admin.clone());
-        storage::set_admin_signers(env, &signers);
-    }
-    if storage::get_admin_threshold(env).is_none() {
-        storage::set_admin_threshold(env, 1);
-    }
-
-    // Migrate legacy Symbol-based privacy key for admin if present.
-    let legacy_privacy_key = (Symbol::new(env, storage::PRIVACY_ENABLED_KEY), admin.clone());
-    if let Some(legacy_enabled) = env
-        .storage()
-        .persistent()
-        .get::<_, bool>(&legacy_privacy_key)
-    {
-        env.storage()
-            .persistent()
-            .set(&storage::DataKey::PrivacyEnabled(admin), &legacy_enabled);
-        env.storage().persistent().remove(&legacy_privacy_key);
-    }
-
-    storage::set_initialized(env, true);
-    storage::set_schema_version(env, storage::SCHEMA_VERSION);
-    Ok(storage::SCHEMA_VERSION)
 }
 
 // ─────────────────────────────────────────────────────────────────────────
@@ -848,6 +858,44 @@ pub fn rotate_fee_collector(
     let next_index = fee_router::rotate_collector(env, &new_collector)?;
     publish_fee_collector_rotated(env, new_collector, next_index);
     Ok(next_index)
+}
+
+/// Withdraw accrued protocol fees for `token` to `recipient` (**Admin only**;
+/// Issue #866 / SC-W8-05).
+///
+/// Draws exclusively from the accrued-fee treasury ledger
+/// (`storage::AccruedFees`), which is only ever credited from the
+/// platform-fee portion of a settlement that had no configured collector to
+/// forward to (see `fee_router::route_payout*`). Escrowed principal is never
+/// credited to this ledger, so a withdrawal can never touch it — enforced
+/// structurally, not just by convention.
+///
+/// # Errors
+/// - [`QuickexError::InvalidAmount`] – `amount` is zero or negative.
+/// - [`QuickexError::Overpayment`] – `amount` exceeds the token's accrued
+///   balance (reused here rather than a dedicated variant — see the
+///   capacity note on [`QuickexError`]).
+/// - [`QuickexError::InsufficientRole`] – caller is not admin.
+pub fn withdraw_fees(
+    env: &Env,
+    caller: &Address,
+    token: Address,
+    amount: i128,
+    recipient: Address,
+) -> Result<(), QuickexError> {
+    require_admin(env, caller)?;
+
+    if amount <= 0 {
+        return Err(QuickexError::InvalidAmount);
+    }
+
+    storage::subtract_accrued_fee(env, &token, amount)?;
+
+    let token_client = token::Client::new(env, &token);
+    token_client.transfer(&env.current_contract_address(), &recipient, &amount);
+
+    publish_fee_withdrawn(env, token, caller.clone(), amount, recipient);
+    Ok(())
 }
 
 /// Set whether a hook contract is allowed to be registered (**Admin only**).

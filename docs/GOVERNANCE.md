@@ -36,6 +36,7 @@ TypeScript with unit tests asserting equality (so prose, JSON, and code cannot d
 | Accessibility & localization baseline | frontend maintainers (web) + mobile maintainers (app) | release readiness review |
 | ADR process and irreversible choices | contract maintainers + backend maintainers | architecture review |
 | Invariants ([INVARIANTS.md](./INVARIANTS.md)) | contract maintainers | architecture review |
+| Dispute arbitration deadlines (`dispute_timeout_secs`) | contract maintainers | architecture review |
 
 Owners are named by role, not by person, so the policy survives staffing changes. Escalation happens in the release
 readiness review described in [../RELEASE_READINESS_CHECKLIST.md](../RELEASE_READINESS_CHECKLIST.md).
@@ -49,6 +50,7 @@ readiness review described in [../RELEASE_READINESS_CHECKLIST.md](../RELEASE_REA
 | Retention schedule | quarterly, and whenever a new data store is added | sweep reports + schedule diff |
 | Accessibility/localization baseline | every release train; the baseline must shrink over time | baseline diff in the PR |
 | Invariants | whenever a contract change lands | contract test suite (`cargo test`) |
+| Dispute timeout parameter | whenever the bound or default changes, and at least once per release train | governance parameter diff + contract test suite (`cargo test`) |
 
 ## 4. Architecture decision records
 
@@ -61,6 +63,72 @@ The ADR process, format contract, and lifecycle live in [adr/README.md](./adr/RE
   setting `Superseded by ADR-NNNN`.
 - Every ADR appears in the index table with a matching title and status.
 
+
+## 4a. Dispute arbitration deadlines
+
+Disputed escrows must never be permanently stranded when the designated arbiter is unresponsive or loses keys
+(`INV-05`, `INV-06`). The escrow contract therefore bounds how long an escrow may remain in
+`EscrowStatus::Disputed`.
+
+### Governance parameter: `dispute_timeout_secs`
+
+| Property | Value |
+|---|---|
+| Type | `u64`, seconds |
+| Configured by | governance multisig, via the contract's governance parameter setter (same path as other escrow governance parameters) |
+| Safe minimum | `MIN_DISPUTE_TIMEOUT_SECS` — long enough for an arbiter to review evidence and submit a resolution |
+| Safe maximum | `MAX_DISPUTE_TIMEOUT_SECS` — short enough that funds cannot be locked indefinitely |
+| Default | the contract's initial value, inside the safe bounds |
+| Validation | values outside `[MIN_DISPUTE_TIMEOUT_SECS, MAX_DISPUTE_TIMEOUT_SECS]` are rejected; the parameter can only be changed through governance, never by a depositor, recipient, or arbiter |
+
+Changing the parameter affects only escrows that enter `Disputed` **after** the change: each escrow records its own
+deadline basis at dispute time, so a governance update can never retroactively shorten or extend an existing
+dispute window.
+
+### Deadline tracking: `disputed_at`
+
+When `dispute()` moves an escrow into `EscrowStatus::Disputed`, the contract records `disputed_at` (ledger
+timestamp) on the `EscrowEntry`. The arbitration deadline for that escrow is:
+
+```
+deadline = disputed_at + dispute_timeout_secs
+```
+
+`disputed_at` is written once, at the moment of dispute, and is never modified afterwards.
+
+### Resolution paths
+
+| Window | Authority | Path | Effect |
+|---|---|---|---|
+| `now < disputed_at + dispute_timeout_secs` | designated arbiter only | arbiter resolution | Arbiter retains **exclusive** resolution authority; the fallback path rejects with a not-yet-timed-out error |
+| `now >= disputed_at + dispute_timeout_secs` | anyone (permissionless fallback) | `resolve_timed_out_dispute` | Refunds the depositor the full escrowed amount and moves the escrow to its terminal refunded state |
+
+The fallback path is a clean refund: the depositor receives exactly the escrowed amount, so `INV-01` (zero value
+loss / conservation of funds) holds, and the transition out of `Disputed` is one-way — a settled escrow can never be
+re-disputed, re-resolved, or refunded a second time (`INV-04`, `INV-05`). A second call to
+`resolve_timed_out_dispute`, or an arbiter resolution after the fallback has settled the escrow, is rejected.
+
+### Event: `DisputeTimedOut`
+
+Emitted exactly once, when `resolve_timed_out_dispute` settles a timed-out dispute.
+
+| Field | Type | Meaning |
+|---|---|---|
+| `escrow_id` | escrow identifier | the escrow that timed out |
+| `depositor` | address | the depositor receiving the refund |
+| `refunded_amount` | token amount | the amount refunded (equal to the escrowed amount) |
+| `elapsed` | `u64`, seconds | `now - disputed_at`, i.e. how long the escrow sat disputed |
+
+The event is distinct from the arbiter-resolution event so indexers and clients can tell an automatic fallback
+settlement apart from an arbiter decision.
+
+### Guarantees
+
+- **Before the deadline**, the arbiter is the only party that can resolve the dispute.
+- **At or after the deadline**, funds cannot remain permanently stranded: `resolve_timed_out_dispute` always
+  succeeds for a still-disputed escrow and refunds the depositor in full.
+- **Terminal states stay terminal**: settlement (by arbiter or by fallback) is strictly one-way, and double
+  settlement is rejected.
 
 ## 5. Machine checks
 

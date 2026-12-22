@@ -103,9 +103,10 @@ export class PathPreviewService {
   constructor(private readonly appConfig: AppConfigService) {}
 
   private resolveHorizonBaseUrl(): string {
-    return this.appConfig.isMainnet
-      ? "https://horizon.stellar.org"
-      : "https://horizon-testnet.stellar.org";
+    return this.appConfig.horizonUrl?.trim() ||
+      (this.appConfig.isMainnet
+        ? "https://horizon.stellar.org"
+        : "https://horizon-testnet.stellar.org");
   }
 
   private assertVerified(ref: PathAssetRefDto): VerifiedAssetRecord {

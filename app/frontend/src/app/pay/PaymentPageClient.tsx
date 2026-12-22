@@ -278,11 +278,10 @@ function LoadingFallback() {
 
 // Simple analytics tracking (replace with your analytics provider)
 function trackAnalyticsEvent(event: string, data: Record<string, unknown>) {
-  if (typeof window !== "undefined") {
-    // Replace with your analytics provider (e.g., PostHog, Google Analytics, etc.)
-    console.log(`[Analytics] ${event}`, data);
-
-    // Example: window.posthog?.capture(event, data);
-    // Example: window.gtag?.('event', event, data);
-  }
+  if (typeof window === "undefined") return;
+  // Replace with your analytics provider (e.g., PostHog, Google Analytics, etc.)
+  // Example: window.posthog?.capture(event, data);
+  // Example: window.gtag?.('event', event, data);
+  void event;
+  void data;
 }

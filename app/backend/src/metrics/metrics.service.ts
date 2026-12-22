@@ -1,5 +1,9 @@
 import { Injectable, Logger, OnModuleInit } from "@nestjs/common";
 import * as client from "prom-client";
+import {
+  assertMetricLabelsBounded,
+  boundedMetricLabel,
+} from "./metric-label-guard";
 
 @Injectable()
 export class MetricsService implements OnModuleInit {
@@ -24,35 +28,16 @@ export class MetricsService implements OnModuleInit {
   private indexerLagLedgers: client.Gauge<string>;
   private indexerLagGuardBlockedRequests: client.Counter<string>;
   private indexerLagGuardStatus: client.Gauge<string>;
+  private indexerLagAlertLevel: client.Gauge<string>;
   private abuseSignalsTotal: client.Counter<string>;
   private abuseSignalsHighScore: client.Counter<string>;
   private abuseSignalsByOutcome: client.Counter<string>;
   private abuseScoresHistogram: client.Histogram<string>;
-  private paymentLinksExpired: client.Counter<string>;
-  private merchantPaymentPreferencesRequests: client.Counter<string>;
-  // Escrow state transition metrics
-  private escrowStateTransitions: client.Counter<string>;
-  private escrowStateTransitionDuration: client.Histogram<string>;
-  private escrowFinalizedTotal: client.Counter<string>;
-  private escrowRefundedTotal: client.Counter<string>;
-  private escrowDisputedTotal: client.Counter<string>;
-  private escrowExtendedTotal: client.Counter<string>;
-  private escrowCleanedTotal: client.Counter<string>;
-  // Observability: SLO, alerting, tracing, dependency probes, operator replays
-  private sloCompliance: client.Gauge<string>;
-  private sloErrorBudgetRemaining: client.Gauge<string>;
-  private sloBurnRate: client.Gauge<string>;
-  private sloStatus: client.Gauge<string>;
-  private alertsFiring: client.Gauge<string>;
-  private dependencyProbeDuration: client.Histogram<string>;
-  private dependencyProbeUp: client.Gauge<string>;
-  private traceContexts: client.Counter<string>;
-  private operatorReplayTotal: client.Counter<string>;
-  private testnetFixtureTotal: client.Counter<string>;
-  private testnetFixtureDuration: client.Histogram<string>;
-  // Blue-green traffic switch outcomes (#562)
-  private blueGreenSwitchTotal: client.Counter<string>;
-  private blueGreenActiveSlot: client.Gauge<string>;
+  private outboxDepth: client.Gauge<string>;
+  private outboxDispatchLagSeconds: client.Gauge<string>;
+  private outboxDispatchTotal: client.Counter<string>;
+  private reconciliationDriftActive: client.Gauge<string>;
+  private reconciliationConsecutiveFailures: client.Gauge<string>;
   private initialized = false;
 
   onModuleInit() {
@@ -175,6 +160,11 @@ export class MetricsService implements OnModuleInit {
         help: "Indexer lag guard status (0=disabled, 1=enabled, 2=overridden, 3=lagging)",
       });
 
+      this.indexerLagAlertLevel = new client.Gauge({
+        name: "indexer_lag_alert_level",
+        help: "Committed indexer lag alert level after hysteresis (0=ok, 1=warning, 2=critical)",
+      });
+
       this.abuseSignalsTotal = new client.Counter({
         name: "abuse_signals_total",
         help: "Total number of abuse signals recorded",
@@ -200,59 +190,30 @@ export class MetricsService implements OnModuleInit {
         buckets: [0, 10, 20, 30, 40, 50, 60, 70, 80, 90, 100],
       });
 
-      this.paymentLinksExpired = new client.Counter({
-        name: "paymentlinks_expired_count",
-        help: "Total number of payment links marked as expired by the expiry sweep",
+      this.outboxDepth = new client.Gauge({
+        name: "outbox_depth",
+        help: "Number of domain events currently waiting in the outbox for dispatch",
       });
 
-      this.merchantPaymentPreferencesRequests = new client.Counter({
-        name: "quickex_merchant_payment_preferences_requests_total",
-        help: "Merchant payment preference requests by operation and stable outcome",
-        labelNames: ["operation", "outcome", "code"],
+      this.outboxDispatchLagSeconds = new client.Gauge({
+        name: "outbox_dispatch_lag_seconds",
+        help: "Seconds the oldest undispatched outbox event has been waiting for delivery",
       });
 
-      // Escrow state transition metrics
-      this.escrowStateTransitions = new client.Counter({
-        name: "escrow_state_transitions_total",
-        help: "Total number of escrow state transitions",
-        labelNames: ["from_state", "to_state", "trigger"],
+      this.outboxDispatchTotal = new client.Counter({
+        name: "outbox_dispatch_total",
+        help: "Total outbox dispatch attempts by outcome",
+        labelNames: ["event_type", "outcome"],
       });
 
-      this.escrowStateTransitionDuration = new client.Histogram({
-        name: "escrow_state_transition_duration_seconds",
-        help: "Duration of escrow state transitions in seconds",
-        labelNames: ["from_state", "to_state", "trigger"],
-        buckets: [0.01, 0.05, 0.1, 0.5, 1, 2, 5, 10],
+      this.reconciliationDriftActive = new client.Gauge({
+        name: "reconciliation_drift_active",
+        help: "Whether the latest reconciliation run exceeded drift thresholds (1) or not (0)",
       });
 
-      this.escrowFinalizedTotal = new client.Counter({
-        name: "escrow_finalized_total",
-        help: "Total number of escrows finalized (spent)",
-        labelNames: ["trigger"], // withdraw, resolve_dispute, resolve_dispute_multi_sig
-      });
-
-      this.escrowRefundedTotal = new client.Counter({
-        name: "escrow_refunded_total",
-        help: "Total number of escrows refunded",
-        labelNames: ["trigger"], // refund, finalize_expired_escrow, resolve_dispute
-      });
-
-      this.escrowDisputedTotal = new client.Counter({
-        name: "escrow_disputed_total",
-        help: "Total number of escrows entering dispute state",
-        labelNames: ["trigger"], // dispute
-      });
-
-      this.escrowExtendedTotal = new client.Counter({
-        name: "escrow_extended_total",
-        help: "Total number of escrow expiry extensions",
-        labelNames: ["trigger"], // extend_escrow_expiry
-      });
-
-      this.escrowCleanedTotal = new client.Counter({
-        name: "escrow_cleaned_total",
-        help: "Total number of escrows cleaned up (storage reclaimed)",
-        labelNames: ["status"], // spent, refunded
+      this.reconciliationConsecutiveFailures = new client.Gauge({
+        name: "reconciliation_consecutive_failures",
+        help: "Number of consecutive failed or skipped reconciliation runs",
       });
 
       this.register.registerMetric(this.httpRequestDuration);
@@ -274,127 +235,39 @@ export class MetricsService implements OnModuleInit {
       this.register.registerMetric(this.indexerLagLedgers);
       this.register.registerMetric(this.indexerLagGuardBlockedRequests);
       this.register.registerMetric(this.indexerLagGuardStatus);
+      this.register.registerMetric(this.indexerLagAlertLevel);
       this.register.registerMetric(this.abuseSignalsTotal);
       this.register.registerMetric(this.abuseSignalsHighScore);
       this.register.registerMetric(this.abuseSignalsByOutcome);
       this.register.registerMetric(this.abuseScoresHistogram);
-      this.register.registerMetric(this.paymentLinksExpired);
-      this.register.registerMetric(this.merchantPaymentPreferencesRequests);
-      // Escrow state transition metrics
-      this.register.registerMetric(this.escrowStateTransitions);
-      this.register.registerMetric(this.escrowStateTransitionDuration);
-      this.register.registerMetric(this.escrowFinalizedTotal);
-      this.register.registerMetric(this.escrowRefundedTotal);
-      this.register.registerMetric(this.escrowDisputedTotal);
-      this.register.registerMetric(this.escrowExtendedTotal);
-      this.register.registerMetric(this.escrowCleanedTotal);
+      this.register.registerMetric(this.outboxDepth);
+      this.register.registerMetric(this.outboxDispatchLagSeconds);
+      this.register.registerMetric(this.outboxDispatchTotal);
+      this.register.registerMetric(this.reconciliationDriftActive);
+      this.register.registerMetric(this.reconciliationConsecutiveFailures);
 
-      // Observability metrics (issues #278-#281). SLO and alert series are
-      // published here rather than by the observability module so they always
-      // land in the same registry the /metrics endpoint scrapes.
-      this.sloCompliance = new client.Gauge({
-        name: "quickex_slo_compliance_ratio",
-        help: "Observed compliance ratio (0-1) per service level objective",
-        labelNames: ["slo", "path", "kind"],
-      });
-
-      this.sloErrorBudgetRemaining = new client.Gauge({
-        name: "quickex_slo_error_budget_remaining_ratio",
-        help: "Remaining error budget ratio (0-1); negative means over budget",
-        labelNames: ["slo", "path"],
-      });
-
-      this.sloBurnRate = new client.Gauge({
-        name: "quickex_slo_error_budget_burn_rate",
-        help: "Error budget burn rate as a multiple of the 30-day budget",
-        labelNames: ["slo", "path"],
-      });
-
-      this.sloStatus = new client.Gauge({
-        help: "Current SLO status (0=ok, 1=insufficient_data, 2=warning, 3=critical)",
-        name: "quickex_slo_status",
-        labelNames: ["slo", "path", "enforced"],
-      });
-
-      this.alertsFiring = new client.Gauge({
-        name: "quickex_alerts_firing",
-        help: "1 when an alert is firing, 0 otherwise",
-        labelNames: ["alert", "severity"],
-      });
-
-      this.dependencyProbeDuration = new client.Histogram({
-        name: "quickex_dependency_probe_duration_seconds",
-        help: "Duration of dependency readiness probes in seconds",
-        labelNames: ["dependency", "criticality", "status"],
-        buckets: [0.05, 0.1, 0.25, 0.5, 1, 2, 5],
-      });
-
-      this.dependencyProbeUp = new client.Gauge({
-        name: "quickex_dependency_probe_up",
-        help: "Last result of a dependency readiness probe (1=healthy, 0=not)",
-        labelNames: ["dependency", "criticality"],
-      });
-
-      this.traceContexts = new client.Counter({
-        name: "quickex_trace_context_total",
-        help: "Trace contexts established per request",
-        labelNames: ["outcome"],
-      });
-
-      this.operatorReplayTotal = new client.Counter({
-        name: "quickex_operator_replay_total",
-        help: "Operator-initiated notification and webhook replays",
-        labelNames: ["target", "outcome"],
-      });
-
-      // Testnet fixture manager (#283). The outcome label is a stable enum so
-      // the cardinality stays bounded: a fixture name is never a label value.
-      this.testnetFixtureTotal = new client.Counter({
-        name: "quickex_testnet_fixture_total",
-        help: "Testnet fixture accounts resolved by outcome",
-        labelNames: ["outcome"],
-      });
-
-      this.testnetFixtureDuration = new client.Histogram({
-        name: "quickex_testnet_fixture_duration_seconds",
-        help: "Wall-clock duration of a testnet fixture resolution",
-        labelNames: ["outcome"],
-        buckets: [0.01, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30],
-      });
-
-      this.register.registerMetric(this.sloCompliance);
-      this.register.registerMetric(this.sloErrorBudgetRemaining);
-      this.register.registerMetric(this.sloBurnRate);
-      this.register.registerMetric(this.sloStatus);
-      this.register.registerMetric(this.alertsFiring);
-      this.register.registerMetric(this.dependencyProbeDuration);
-      this.register.registerMetric(this.dependencyProbeUp);
-      this.register.registerMetric(this.traceContexts);
-      this.register.registerMetric(this.operatorReplayTotal);
-      // Blue-green traffic switch outcomes (#562). `outcome` is a bounded
-      // enum (see BLUE_GREEN_SWITCH_OUTCOMES) so a controller response body
-      // can never become a label value.
-      this.blueGreenSwitchTotal = new client.Counter({
-        name: "quickex_blue_green_switch_total",
-        help: "Blue-green traffic switch outcomes by bounded outcome code",
-        labelNames: ["outcome"],
-      });
-
-      this.blueGreenActiveSlot = new client.Gauge({
-        name: "quickex_blue_green_active_slot",
-        help: "Active blue-green slot (1=active, 0=inactive)",
-        labelNames: ["slot"],
-      });
-
-      this.register.registerMetric(this.testnetFixtureTotal);
-      this.register.registerMetric(this.testnetFixtureDuration);
-      this.register.registerMetric(this.blueGreenSwitchTotal);
-      this.register.registerMetric(this.blueGreenActiveSlot);
+      // BE-115: fail fast at boot if any registered metric uses a label source
+      // that is not covered by the bounded-label policy.
+      this.assertAllMetricLabelsBounded();
 
       this.initialized = true;
     } catch {
       this.logger.error("Failed to initialize metrics");
       this.initialized = false;
+    }
+  }
+
+  /**
+   * BE-115: every label name registered on a metric must have a bounded
+   * policy (see metric-label-guard.ts). Throws when a new metric is added
+   * with an unbounded label source so the test suite catches it immediately.
+   */
+  private assertAllMetricLabelsBounded(): void {
+    for (const metric of this.register.getMetricsAsArray()) {
+      const labelNames = (metric as { labelNames?: readonly string[] }).labelNames;
+      if (labelNames) {
+        assertMetricLabelsBounded(labelNames);
+      }
     }
   }
 
@@ -465,7 +338,9 @@ export class MetricsService implements OnModuleInit {
     }
 
     try {
-      this.ingestionLagSeconds.labels(contractId).set(lagSeconds);
+      this.ingestionLagSeconds
+        .labels(boundedMetricLabel("contract_id", contractId))
+        .set(lagSeconds);
     } catch (error) {}
   }
 
@@ -541,7 +416,11 @@ export class MetricsService implements OnModuleInit {
     }
     try {
       this.sorobanRpcFailoverTotal
-        .labels(fromEndpoint, toEndpoint, reason)
+        .labels(
+          boundedMetricLabel("from_endpoint", fromEndpoint),
+          boundedMetricLabel("to_endpoint", toEndpoint),
+          boundedMetricLabel("reason", reason),
+        )
         .inc();
     } catch (error) {}
   }
@@ -552,7 +431,9 @@ export class MetricsService implements OnModuleInit {
     }
     try {
       for (const url of allEndpoints) {
-        this.sorobanRpcActiveEndpoint.labels(url).set(url === endpoint ? 1 : 0);
+        this.sorobanRpcActiveEndpoint
+          .labels(boundedMetricLabel("endpoint", url))
+          .set(url === endpoint ? 1 : 0);
       }
     } catch (error) {}
   }
@@ -561,7 +442,10 @@ export class MetricsService implements OnModuleInit {
     if (!this.initialized || !this.sorobanIndexerUnknownSchemaVersion) return;
     try {
       this.sorobanIndexerUnknownSchemaVersion
-        .labels(eventName, String(schemaVersion))
+        .labels(
+          boundedMetricLabel("event_name", eventName),
+          boundedMetricLabel("schema_version", String(schemaVersion)),
+        )
         .inc();
     } catch (error) {}
   }
@@ -608,6 +492,13 @@ export class MetricsService implements OnModuleInit {
     } catch (error) {}
   }
 
+  setIndexerLagAlertLevel(level: 0 | 1 | 2) {
+    if (!this.initialized || !this.indexerLagAlertLevel) return;
+    try {
+      this.indexerLagAlertLevel.set(level);
+    } catch (error) {}
+  }
+
   setIndexerLagGuardStatus(status: 0 | 1 | 2 | 3) {
     if (!this.initialized || !this.indexerLagGuardStatus) return;
     try {
@@ -631,237 +522,50 @@ export class MetricsService implements OnModuleInit {
         const scoreRange =
           score >= 80 ? "80-100" : score >= 50 ? "50-79" : "30-49";
         const topTag = tags[0] ?? "none";
-        this.abuseSignalsHighScore?.labels(scoreRange, topTag).inc();
+        this.abuseSignalsHighScore
+          ?.labels(scoreRange, boundedMetricLabel("top_tag", topTag))
+          .inc();
       }
     } catch (error) {}
   }
 
-  recordPaymentLinkExpired() {
-    if (!this.initialized || !this.paymentLinksExpired) return;
+  setOutboxDepth(depth: number) {
+    if (!this.initialized || !this.outboxDepth) return;
     try {
-      this.paymentLinksExpired.inc();
+      this.outboxDepth.set(depth);
     } catch (error) {}
   }
 
-  recordMerchantPaymentPreferencesRequest(
-    operation: "read" | "save",
-    outcome: "success" | "replayed" | "failure",
-    code = "none",
+  setOutboxDispatchLagSeconds(lagSeconds: number) {
+    if (!this.initialized || !this.outboxDispatchLagSeconds) return;
+    try {
+      this.outboxDispatchLagSeconds.set(lagSeconds);
+    } catch (error) {}
+  }
+
+  recordOutboxDispatch(
+    eventType: string,
+    outcome: "success" | "retry" | "dead",
   ) {
-    if (!this.initialized || !this.merchantPaymentPreferencesRequests) return;
+    if (!this.initialized || !this.outboxDispatchTotal) return;
     try {
-      this.merchantPaymentPreferencesRequests.labels(operation, outcome, code).inc();
-    } catch {}
-  }
-
-  // Escrow state transition metrics
-  recordEscrowStateTransition(
-    fromState: string,
-    toState: string,
-    trigger: string,
-    durationSeconds?: number,
-  ) {
-    if (!this.initialized || !this.escrowStateTransitions) {
-      return;
-    }
-    try {
-      this.escrowStateTransitions.labels(fromState, toState, trigger).inc();
-      if (durationSeconds !== undefined && this.escrowStateTransitionDuration) {
-        this.escrowStateTransitionDuration.labels(fromState, toState, trigger).observe(durationSeconds);
-      }
+      this.outboxDispatchTotal.labels(eventType, outcome).inc();
     } catch (error) {}
   }
 
-  recordEscrowFinalized(trigger: "withdraw" | "resolve_dispute" | "resolve_dispute_multi_sig") {
-    if (!this.initialized || !this.escrowFinalizedTotal) {
-      return;
-    }
+  /** Set whether the latest reconciliation run exceeded drift thresholds (BE-124). */
+  setReconciliationDriftActive(active: 0 | 1) {
+    if (!this.initialized || !this.reconciliationDriftActive) return;
     try {
-      this.escrowFinalizedTotal.labels(trigger).inc();
+      this.reconciliationDriftActive.set(active);
     } catch (error) {}
   }
 
-  recordEscrowRefunded(trigger: "refund" | "finalize_expired_escrow" | "resolve_dispute") {
-    if (!this.initialized || !this.escrowRefundedTotal) {
-      return;
-    }
+  /** Set the current consecutive failed/skipped reconciliation run count (BE-124). */
+  setReconciliationConsecutiveFailures(count: number) {
+    if (!this.initialized || !this.reconciliationConsecutiveFailures) return;
     try {
-      this.escrowRefundedTotal.labels(trigger).inc();
-    } catch (error) {}
-  }
-
-  recordEscrowDisputed(trigger: "dispute") {
-    if (!this.initialized || !this.escrowDisputedTotal) {
-      return;
-    }
-    try {
-      this.escrowDisputedTotal.labels(trigger).inc();
-    } catch (error) {}
-  }
-
-  recordEscrowExtended(trigger: "extend_escrow_expiry") {
-    if (!this.initialized || !this.escrowExtendedTotal) {
-      return;
-    }
-    try {
-      this.escrowExtendedTotal.labels(trigger).inc();
-    } catch (error) {}
-  }
-
-  recordEscrowCleaned(status: "spent" | "refunded") {
-    if (!this.initialized || !this.escrowCleanedTotal) {
-      return;
-    }
-    try {
-      this.escrowCleanedTotal.labels(status).inc();
-    } catch (error) {}
-  }
-
-  // ── Observability recorders (issues #278-#281) ─────────────────────────────
-  // Every recorder is a silent no-op when the registry is not initialized and
-  // swallows its own errors, matching the behaviour of the existing
-  // recorders: a metrics failure must never become an API failure.
-
-  /**
-   * Publish the evaluated SLO report. `null` ratios are published as NaN so
-   * Prometheus distinguishes "no observation" from "0% compliant" — writing 0
-   * for an unobserved objective would page an operator for no reason.
-   */
-  recordSloEvaluation(evaluation: {
-    id: string;
-    path: string;
-    kind: string;
-    enforced: boolean;
-    observedRatio: number | null;
-    burnRate: number | null;
-    remainingBudgetRatio: number | null;
-    status: string;
-  }) {
-    if (!this.initialized) return;
-
-    const toNaN = (value: number | null) => (value === null ? NaN : value);
-
-    try {
-      this.sloCompliance
-        .labels(evaluation.id, evaluation.path, evaluation.kind)
-        .set(toNaN(evaluation.observedRatio));
-      this.sloBurnRate
-        .labels(evaluation.id, evaluation.path)
-        .set(toNaN(evaluation.burnRate));
-      this.sloErrorBudgetRemaining
-        .labels(evaluation.id, evaluation.path)
-        .set(toNaN(evaluation.remainingBudgetRatio));
-      this.sloStatus
-        .labels(
-          evaluation.id,
-          evaluation.path,
-          evaluation.enforced ? "true" : "false",
-        )
-        .set(SLO_STATUS_CODES[evaluation.status] ?? 1);
-    } catch (error) {}
-  }
-
-  /** Publish whether an alert is currently firing (1) or not (0). */
-  recordAlertState(alertId: string, severity: string, firing: boolean) {
-    if (!this.initialized || !this.alertsFiring) return;
-    try {
-      this.alertsFiring.labels(alertId, severity).set(firing ? 1 : 0);
-    } catch (error) {}
-  }
-
-  recordDependencyProbe(
-    dependency: string,
-    status: string,
-    durationMs: number,
-    criticality = "unknown",
-  ) {
-    if (!this.initialized) return;
-    try {
-      this.dependencyProbeDuration
-        .labels(dependency, criticality, status)
-        .observe(durationMs / 1000);
-      this.dependencyProbeUp
-        .labels(dependency, criticality)
-        .set(status === "healthy" ? 1 : 0);
-    } catch (error) {}
-  }
-
-  /**
-   * `outcome` is one of `started`, `continued` or `replaced_malformed`, and
-   * `hasBaggage` is a boolean, never the baggage contents, so user-controlled
-   * values can never become a label.
-   */
-  recordTraceContext(outcome: string, hasBaggage: boolean) {
-    if (!this.initialized || !this.traceContexts) return;
-    try {
-      this.traceContexts.labels(outcome).inc();
-      if (hasBaggage) {
-        this.traceContexts.labels("baggage_forwarded").inc();
-      }
-    } catch (error) {}
-  }
-
-  /** `target` is `notification` or `webhook`; `outcome` is a stable code. */
-  recordOperatorReplay(target: string, outcome: string) {
-    if (!this.initialized || !this.operatorReplayTotal) return;
-    try {
-      this.operatorReplayTotal.labels(target, outcome).inc();
-    } catch (error) {}
-  }
-
-  /**
-   * Record a resolved testnet fixture account (#283).
-   *
-   * `outcome` is one of the bounded `FixtureStatus` values. The fixture *name*
-   * is deliberately not a label: labels are a permanent, unbounded cost in the
-   * registry, and a fixture set is expected to grow over time.
-   */
-  recordTestnetFixture(outcome: string, durationSeconds?: number) {
-    if (!this.initialized || !this.testnetFixtureTotal) return;
-    try {
-      this.testnetFixtureTotal.labels(outcome).inc();
-      if (
-        typeof durationSeconds === 'number' &&
-        Number.isFinite(durationSeconds) &&
-        this.testnetFixtureDuration
-      ) {
-        this.testnetFixtureDuration.labels(outcome).observe(durationSeconds);
-      }
-    } catch (error) {}
-  }
-
-  /**
-   * Record the outcome of a blue-green traffic switch (#562).
-   *
-   * `outcome` must be one of `BLUE_GREEN_SWITCH_OUTCOMES`; unknown values are
-   * collapsed to `unknown` so a malformed controller response can never grow
-   * the label cardinality.
-   */
-  recordBlueGreenSwitch(outcome: string) {
-    if (!this.initialized || !this.blueGreenSwitchTotal) return;
-    try {
-      const bounded = BLUE_GREEN_SWITCH_OUTCOMES.includes(outcome)
-        ? outcome
-        : "unknown";
-      this.blueGreenSwitchTotal.labels(bounded).inc();
-    } catch (error) {}
-  }
-
-  /**
-   * Publish which blue-green slot currently receives traffic. `null` means the
-   * active slot is unknown (e.g. after an uncertain switch result); in that
-   * case every known slot is marked inactive rather than guessing.
-   */
-  setBlueGreenActiveSlot(activeSlot: string | null, allSlots: string[] = []) {
-    if (!this.initialized || !this.blueGreenActiveSlot) return;
-    try {
-      const slots = new Set(allSlots);
-      if (activeSlot) {
-        slots.add(activeSlot);
-      }
-      for (const slot of slots) {
-        this.blueGreenActiveSlot.labels(slot).set(slot === activeSlot ? 1 : 0);
-      }
+      this.reconciliationConsecutiveFailures.set(count);
     } catch (error) {}
   }
 }

@@ -21,6 +21,13 @@ graph TD
 - **Contracts:** Soroban smart contracts (Rust)
 - **Mobile App:** Expo Router app in `app/mobile` — see [Mobile Architecture](./MOBILE-ARCHITECTURE.md)
 
+## API Routing
+
+The backend registers no global route prefix: a controller's `@Controller(...)`
+argument is its full public path. Canonical prefixes are unprefixed resource
+paths, and the rule is enforced by a check that runs over every
+`*.controller.ts`. See [Routing Conventions](./ROUTING-CONVENTIONS.md).
+
 ---
 
 For more details, see [docs/](./).

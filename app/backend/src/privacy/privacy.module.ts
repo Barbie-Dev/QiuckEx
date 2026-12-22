@@ -1,6 +1,12 @@
 import { Module } from "@nestjs/common";
+import { AuthModule } from "../auth";
+import { AuditModule } from "../audit/audit.module";
+import { SupabaseModule } from "../supabase/supabase.module";
+import { PrivacyAdminController } from "./privacy-admin.controller";
 import { PrivacyController } from "./privacy.controller";
-import { AdminPrivacyController } from "./admin-privacy.controller";
+import { PrivacyDebugGuard } from "./privacy-debug.guard";
+import { PrivacyRetentionScheduler } from "./privacy-retention.scheduler";
+import { PrivacyRetentionService } from "./privacy-retention.service";
 import { PrivacyService } from "./privacy.service";
 import { DeletionRequestService, InMemoryDeletionRequestRepository, SupabaseDeletionRequestRepository, DELETION_REQUEST_REPOSITORY } from "./deletion-requests/deletion-request.service";
 import { RetentionService, RETENTION_DRIVER, InMemoryRetentionDriver } from "./retention/retention.service";
@@ -13,29 +19,14 @@ import { SupabaseModule } from "../supabase/supabase.module";
 import { UsernamesModule } from "../usernames/usernames.module";
 
 @Module({
-  imports: [
-    ApiKeysModule,
-    AuditModule,
-    FeatureFlagsModule,
-    MetricsModule,
-    SupabaseModule,
-    UsernamesModule,
-  ],
-  controllers: [PrivacyController, AdminPrivacyController],
+  imports: [AuditModule, AuthModule, SupabaseModule],
+  controllers: [PrivacyController, PrivacyAdminController],
   providers: [
     PrivacyService,
-    DeletionRequestService,
-    RetentionService,
-    {
-      provide: DELETION_REQUEST_REPOSITORY,
-      useClass: SupabaseDeletionRequestRepository,
-    },
-    {
-      provide: RETENTION_DRIVER,
-      useClass: InMemoryRetentionDriver,
-    },
-    ApiKeyGuard,
+    PrivacyRetentionService,
+    PrivacyRetentionScheduler,
+    PrivacyDebugGuard,
   ],
-  exports: [PrivacyService, DeletionRequestService, RetentionService],
+  exports: [PrivacyService, PrivacyRetentionService, PrivacyDebugGuard],
 })
 export class PrivacyModule {}
