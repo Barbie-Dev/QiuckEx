@@ -18,7 +18,7 @@ export type DataFreshness = "fresh" | "stale" | "unknown";
  *
  * Only coarse status fields are kept. Error details, latency numbers,
  * dependency URLs, versions and any other operational metadata returned by
- * `/health` or `/status` are deliberately dropped.
+ * `/health` are deliberately dropped.
  */
 export interface ServiceHealthSummary {
   backend: "healthy" | "unavailable";
@@ -70,19 +70,6 @@ function readHealthCheck(
   const check = checks[key];
   if (!isRecord(check)) return "unknown";
   return normalizeDependencyStatus(check.status);
-}
-
-function readStatusComponent(
-  status: Record<string, unknown>,
-  name: string,
-): DependencyStatus {
-  const components = Array.isArray(status.components) ? status.components : [];
-  for (const component of components) {
-    if (isRecord(component) && component.name === name) {
-      return normalizeDependencyStatus(component.status);
-    }
-  }
-  return "unknown";
 }
 
 function parseDataFreshness(header: string | null | undefined): DataFreshness {
@@ -146,12 +133,11 @@ export function unavailableHealthSummary(
 }
 
 /**
- * Converts raw `/health` and `/status` payloads into a safe, minimal summary.
+ * Converts a raw `/health` payload into a safe, minimal summary.
  * Unknown fields are ignored so internal error strings never reach the UI.
  */
 export function sanitizeHealthSummary(
   healthPayload: unknown,
-  statusPayload?: unknown,
   freshnessHeader?: string | null,
   checkedAt: string = new Date().toISOString(),
 ): ServiceHealthSummary {
@@ -159,27 +145,21 @@ export function sanitizeHealthSummary(
     return unavailableHealthSummary(freshnessHeader, checkedAt);
   }
 
-  const status = isRecord(statusPayload) ? statusPayload : null;
   const freshness = parseDataFreshness(freshnessHeader);
 
-  const horizon = pickKnown(
-    readHealthCheck(healthPayload, "horizon"),
-    status ? readStatusComponent(status, "horizon") : "unknown",
-  );
-  const sorobanRpc = pickKnown(
-    readHealthCheck(healthPayload, "soroban_rpc"),
-    status ? readStatusComponent(status, "soroban_rpc") : "unknown",
-  );
+  const horizon = readHealthCheck(healthPayload, "horizon");
+  const sorobanRpc = readHealthCheck(healthPayload, "soroban_rpc");
   const supabase = readHealthCheck(healthPayload, "supabase");
-  const componentIndexer = status
-    ? readStatusComponent(status, "ingestion")
-    : "unknown";
+  const reportedIndexer = pickKnown(
+    readHealthCheck(healthPayload, "ingestion"),
+    readHealthCheck(healthPayload, "indexer"),
+  );
   const indexer: DependencyStatus =
-    componentIndexer !== "unknown"
-      ? componentIndexer
-      : freshness === "stale"
-        ? "degraded"
-        : "unknown";
+    freshness === "stale"
+      ? reportedIndexer === "unhealthy"
+        ? "unhealthy"
+        : "degraded"
+      : reportedIndexer;
 
   const relevant = [horizon, sorobanRpc, supabase, indexer].filter(
     (value) => value !== "unknown",
@@ -225,30 +205,21 @@ async function fetchServiceHealthSummary(
       signal: controller.signal,
     };
 
-    const [healthResult, statusResult] = await Promise.allSettled([
-      fetch(`${apiBase}/health`, requestInit),
-      fetch(`${apiBase}/status`, requestInit),
-    ]);
-
     let healthPayload: unknown = null;
     let freshness: string | null = null;
 
-    if (healthResult.status === "fulfilled" && healthResult.value.ok) {
-      freshness = readHeader(healthResult.value, "x-quickex-data-freshness");
-      healthPayload = await healthResult.value.json().catch(() => null);
-    }
-
-    let statusPayload: unknown = null;
-    if (statusResult.status === "fulfilled" && statusResult.value.ok) {
-      if (!freshness) {
-        freshness = readHeader(statusResult.value, "x-quickex-data-freshness");
+    try {
+      const response = await fetch(`${apiBase}/health`, requestInit);
+      if (response.ok) {
+        freshness = readHeader(response, "x-quickex-data-freshness");
+        healthPayload = await response.json().catch(() => null);
       }
-      statusPayload = await statusResult.value.json().catch(() => null);
+    } catch {
+      // Fall through to the unavailable summary below.
     }
 
     return sanitizeHealthSummary(
       healthPayload,
-      statusPayload,
       freshness,
       new Date().toISOString(),
     );

@@ -16,21 +16,9 @@ const healthPayload = {
     supabase: { status: "healthy", latency: 12, error: "internal database host" },
     horizon: { status: "unhealthy", latency: 5000, error: "https://horizon.internal.example secret" },
     soroban_rpc: { status: "healthy", latency: 20 },
+    ingestion: { status: "degraded", latency: 5 },
     redis: { status: "degraded", latency: 1 },
   },
-};
-
-const statusPayload = {
-  status: "down",
-  network: "testnet",
-  lastLedger: 42,
-  timestamp: "2026-01-01T00:00:00.000Z",
-  version: "0.1.0",
-  components: [
-    { name: "horizon", status: "down", detail: "Network: testnet" },
-    { name: "soroban_rpc", status: "operational" },
-    { name: "ingestion", status: "degraded" },
-  ],
 };
 
 function mockResponse(body: unknown, headers: Record<string, string> = {}) {
@@ -51,7 +39,7 @@ function setVisibility(state: DocumentVisibilityState) {
 
 describe("sanitizeHealthSummary", () => {
   it("keeps only coarse statuses and never copies error details", () => {
-    const summary = sanitizeHealthSummary(healthPayload, statusPayload);
+    const summary = sanitizeHealthSummary(healthPayload);
 
     expect(summary.backend).toBe("healthy");
     expect(summary.horizon).toBe("unhealthy");
@@ -69,7 +57,6 @@ describe("sanitizeHealthSummary", () => {
         status: "healthy",
         checks: { horizon: { status: "healthy" }, soroban_rpc: { status: "healthy" } },
       },
-      null,
       "stale",
     );
 
@@ -106,7 +93,6 @@ describe("useServiceHealth", () => {
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
       if (url.endsWith("/health")) return mockResponse(healthPayload);
-      if (url.endsWith("/status")) return mockResponse(statusPayload);
       return Promise.reject(new Error(`Unexpected URL: ${url}`));
     });
     vi.stubGlobal("fetch", fetchMock);
@@ -127,7 +113,7 @@ describe("useServiceHealth", () => {
       await vi.advanceTimersByTimeAsync(0);
     });
 
-    expect(fetchMock).toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(result.current.summary?.horizon).toBe("unhealthy");
 
     setVisibility("hidden");
@@ -143,27 +129,31 @@ describe("useServiceHealth", () => {
     expect(fetchMock.mock.calls.length).toBe(callsAfterHide);
   });
 
-  it("polls every 60 seconds while the tab is visible", async () => {
+  it("polls only /health every 60 seconds while the tab is visible", async () => {
     const fetchMock = vi.fn((input: RequestInfo | URL) => {
       const url = String(input);
-      if (url.endsWith("/health")) return mockResponse(healthPayload);
-      return mockResponse(statusPayload);
+      if (url.endsWith("/health")) {
+        return mockResponse(healthPayload, { "x-quickex-data-freshness": "stale" });
+      }
+      return Promise.reject(new Error(`Unexpected URL: ${url}`));
     });
     vi.stubGlobal("fetch", fetchMock);
 
-    const { unmount } = renderHook(() => useServiceHealth());
+    const { result, unmount } = renderHook(() => useServiceHealth());
     await act(async () => {
       await vi.advanceTimersByTimeAsync(0);
     });
 
-    const initialCalls = fetchMock.mock.calls.length;
-    expect(initialCalls).toBe(2);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(String(fetchMock.mock.calls[0][0])).toMatch(/\/health$/);
+    expect(result.current.summary?.dataFreshness).toBe("stale");
 
     await act(async () => {
       await vi.advanceTimersByTimeAsync(HEALTH_POLL_INTERVAL_MS);
     });
 
-    expect(fetchMock.mock.calls.length).toBe(initialCalls + 2);
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls.every(([url]) => String(url).endsWith("/health"))).toBe(true);
     unmount();
   });
 });
