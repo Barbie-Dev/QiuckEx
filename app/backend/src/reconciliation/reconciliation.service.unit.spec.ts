@@ -1,219 +1,438 @@
 import { ReconciliationService } from './reconciliation.service';
-import { EscrowDbStatus, PaymentDbStatus } from './types/reconciliation.types';
+import { ReconciliationRunRepository } from './reconciliation-run.repository';
+import { AppConfigService } from '../config/app-config.service';
+import { SupabaseService } from '../supabase/supabase.service';
+import { MetricsService } from '../metrics/metrics.service';
+import { SentryService } from '../sentry/sentry.service';
+import {
+  PaymentDbStatus,
+  ReconciliationAction,
+  ReconciliationReport,
+} from './types/reconciliation.types';
 
-describe('ReconciliationService divergence detection', () => {
-  it('detects missing, duplicate and amount-mismatched escrow records against Horizon', async () => {
+describe('ReconciliationService payment totals', () => {
+  const makePayment = (overrides: Partial<{
+    stellar_tx_hash: string;
+    amount: string;
+  }> = {}) => ({
+    id: 'payment-1',
+    stellar_tx_hash: 'tx-1',
+    status: PaymentDbStatus.Paid,
+    amount: '10.0000000',
+    asset: 'XLM',
+    from_address: 'GFROM',
+    to_address: 'GTO',
+    memo: null,
+    created_at: '2026-10-18T12:00:00.000Z',
+    updated_at: '2026-10-18T12:00:00.000Z',
+    ...overrides,
+  });
+
+  function createService(
+    payments: ReturnType<typeof makePayment>[],
+    operationsByHash: Record<string, Array<Record<string, unknown>>>,
+    missingOnChainHashes: string[] = [],
+  ) {
     const supabase = {
+      fetchPaidPayments: jest.fn().mockResolvedValue(payments),
       fetchPendingEscrows: jest.fn().mockResolvedValue([]),
       fetchPendingPayments: jest.fn().mockResolvedValue([]),
-      fetchPaidPayments: jest.fn().mockResolvedValue([]),
-      fetchAllEscrows: jest.fn().mockResolvedValue([
-        {
-          id: 'e1',
-          contract_address: 'GA1',
-          status: EscrowDbStatus.Active,
-          amount: '100',
-          asset: 'XLM',
-          from_address: 'GFROM',
-          to_address: 'GTO',
-          expires_at: null,
-          created_at: '2024-01-01T00:00:00.000Z',
-          updated_at: '2024-01-01T00:00:00.000Z',
-        },
-        {
-          id: 'e2',
-          contract_address: 'GA1',
-          status: EscrowDbStatus.Pending,
-          amount: '90',
-          asset: 'XLM',
-          from_address: 'GFROM',
-          to_address: 'GTO',
-          expires_at: null,
-          created_at: '2024-01-02T00:00:00.000Z',
-          updated_at: '2024-01-02T00:00:00.000Z',
-        },
-        {
-          id: 'e3',
-          contract_address: 'GA2',
-          status: EscrowDbStatus.Pending,
-          amount: '150',
-          asset: 'XLM',
-          from_address: 'GFROM',
-          to_address: 'GTO',
-          expires_at: null,
-          created_at: '2024-01-03T00:00:00.000Z',
-          updated_at: '2024-01-03T00:00:00.000Z',
-        },
-      ]),
-      fetchAllPayments: jest.fn().mockResolvedValue([]),
-      updateEscrowStatus: jest.fn(),
-      updatePaymentStatus: jest.fn(),
-      flagIrreconcilableEscrow: jest.fn(),
-      flagIrreconcilablePayment: jest.fn(),
-    } as any;
-
+    };
     const metrics = {
-      recordExternalCall: jest.fn(),
       recordError: jest.fn(),
-    } as any;
-
-    const service = new ReconciliationService({ network: 'testnet' } as any, supabase, metrics);
-    (service as any).server = {
-      loadAccount: jest.fn((address: string) => {
-        if (address === 'GA1') {
-          return Promise.resolve({ balances: [{ asset_type: 'native', balance: '5.0000000' }] });
-        }
-        if (address === 'GA2') {
-          return Promise.reject({ response: { status: 404 } });
-        }
-        return Promise.reject(new Error('not found'));
-      }),
+      recordExternalCall: jest.fn(),
+      setReconciliationDriftActive: jest.fn(),
+      setReconciliationConsecutiveFailures: jest.fn(),
     };
-
-    const divergences = await (service as any).detectDivergences('run-1', 50);
-
-    expect(divergences.some((d: any) => d.type === 'duplicate' && d.entity === 'escrow')).toBe(true);
-    expect(divergences.some((d: any) => d.type === 'missing' && d.entity === 'escrow')).toBe(true);
-    expect(divergences.some((d: any) => d.type === 'amount_mismatch' && d.entity === 'escrow')).toBe(true);
-  });
-
-  it('computes divergence and auto-match rates from the report', () => {
-    const service = new ReconciliationService({ network: 'testnet' } as any, {} as any, {} as any);
-    const report = {
-      escrows: { processed: 10, updated: 2 },
-      payments: { processed: 5, updated: 1 },
-      divergences: [
-        { type: 'missing', entity: 'escrow' },
-        { type: 'duplicate', entity: 'payment' },
-      ],
-    } as any;
-
-    const metrics = (service as any).buildMetrics(report, 2);
-    expect(metrics.divergence_rate).toBeCloseTo(0.1333333333, 5);
-    expect(metrics.auto_match_rate).toBeCloseTo(0.2, 5);
-  });
-
-  it('uses the Horizon payment operation amount for observed totals', async () => {
-    const payment = {
-      id: 'p1',
-      stellar_tx_hash: 'tx-hash',
-      status: PaymentDbStatus.Paid,
-      amount: '10.0000000',
-      asset: 'XLM',
-      from_address: 'GFROM',
-      to_address: 'GTO',
-      memo: null,
-      created_at: '2024-01-01T00:00:00.000Z',
-      updated_at: '2024-01-01T00:00:00.000Z',
+    const sentry = { captureMessage: jest.fn() };
+    const runRepository = {
+      save: jest.fn().mockResolvedValue(undefined),
+      countConsecutiveIncompleteRuns: jest.fn().mockResolvedValue(0),
+      listRuns: jest.fn(),
+      findById: jest.fn(),
     };
-    const supabase = { fetchPaidPayments: jest.fn().mockResolvedValue([payment]) } as any;
-    const metrics = { recordExternalCall: jest.fn(), recordError: jest.fn() } as any;
-    const service = new ReconciliationService({ network: 'testnet' } as any, supabase, metrics);
-    (service as any).server = {
-      transactions: () => ({ transaction: () => ({ call: jest.fn().mockResolvedValue({ successful: true }) }) }),
-      operations: () => ({
-        forTransaction: () => ({
-          limit: () => ({
-            call: jest.fn().mockResolvedValue({
-              records: [{
-                type: 'payment',
-                from: 'GFROM',
-                to: 'GTO',
-                asset_type: 'native',
-                amount: '9.5000000',
-              }],
+    const service = new ReconciliationService(
+      {
+        network: 'testnet',
+        reconciliationBatchSize: 50,
+        reconciliationDriftCountThreshold: 5,
+        reconciliationDriftAmountThresholdStroops: '0',
+        reconciliationConsecutiveFailureAlertThreshold: 3,
+      } as never,
+      supabase as never,
+      metrics as never,
+      runRepository as never,
+      sentry as never,
+    );
+    Object.defineProperty(service, 'server', {
+      value: {
+        operations: () => ({
+          forTransaction: (hash: string) => ({
+            call: jest.fn(async () => {
+              if (missingOnChainHashes.includes(hash)) {
+                throw Object.assign(new Error('Not Found'), {
+                  response: { status: 404 },
+                });
+              }
+              return { records: operationsByHash[hash] ?? [] };
             }),
           }),
         }),
-      }),
-    };
+      },
+    });
 
-    const comparison = await (service as any).comparePaymentTotals('run-1');
-    expect(comparison.payments.expectedTotalAmount).toBe('100000000');
-    expect(comparison.payments.observedTotalAmount).toBe('95000000');
-    expect(comparison.payments.amountMismatchCount).toBe(1);
-    expect(comparison.payments.assets.XLM.observedTotalAmount).toBe('95000000');
-    expect(comparison.payments.exceedsThreshold).toBe(true);
+    return { service, metrics, sentry, runRepository };
+  }
+
+  const successfulPaymentOperation = (amount: string) => ({
+    type: 'payment',
+    amount,
+    transaction_successful: true,
   });
 
-  it('marks totals incomplete when a successful transaction has no observable payment operation', async () => {
-    const payment = {
-      id: 'p2',
-      stellar_tx_hash: 'soroban-tx',
-      status: PaymentDbStatus.Paid,
-      amount: '5.0000000',
-      asset: 'XLM',
-      from_address: 'GFROM',
-      to_address: 'GTO',
-      memo: null,
-      created_at: '2024-01-01T00:00:00.000Z',
-      updated_at: '2024-01-01T00:00:00.000Z',
-    };
-    const service = new ReconciliationService(
-      { network: 'testnet' } as any,
-      { fetchPaidPayments: jest.fn().mockResolvedValue([payment]) } as any,
-      { recordExternalCall: jest.fn(), recordError: jest.fn() } as any,
+  it('reports a clean comparison from confirmed Horizon payment operations', async () => {
+    const { service, metrics, sentry } = createService(
+      [makePayment()],
+      { 'tx-1': [successfulPaymentOperation('10.0000000')] },
     );
-    (service as any).server = {
-      transactions: () => ({ transaction: () => ({ call: jest.fn().mockResolvedValue({ successful: true }) }) }),
-      operations: () => ({
-        forTransaction: () => ({
-          limit: () => ({ call: jest.fn().mockResolvedValue({ records: [{ type: 'invoke_host_function' }] }) }),
-        }),
-      }),
-    };
 
-    const comparison = await (service as any).comparePaymentTotals('run-2');
-    expect(comparison.payments.unresolvedCount).toBe(1);
-    expect(comparison.payments.complete).toBe(false);
-    expect(comparison.payments.observedTotalAmount).toBe('0');
-    expect((service as any).generateDiscrepancyAlert({
-      runId: 'run-2',
-      totalsComparison: comparison,
-    })).toEqual(expect.objectContaining({ severity: 'warning' }));
+    const report = await service.runReconciliation(10);
+
+    expect(report.totalsComparison?.payments).toEqual({
+      expectedCount: 1,
+      observedCount: 1,
+      countDiscrepancy: 0,
+      expectedTotalAmount: '100000000',
+      observedTotalAmount: '100000000',
+      amountDiscrepancy: '0',
+      exceedsThreshold: false,
+    });
+    expect(report.alert).toBeUndefined();
+    expect(metrics.setReconciliationDriftActive).toHaveBeenCalledWith(0);
+    expect(sentry.captureMessage).not.toHaveBeenCalled();
   });
 
-  it('does not match an issued asset by code when its issuer differs', async () => {
-    const payment = {
-      id: 'p3',
-      stellar_tx_hash: 'issued-asset-tx',
-      status: PaymentDbStatus.Paid,
-      amount: '5.0000000',
-      asset: 'USDC:GISSUER_A',
-      from_address: 'GFROM',
-      to_address: 'GTO',
-      memo: null,
-      created_at: '2024-01-01T00:00:00.000Z',
-      updated_at: '2024-01-01T00:00:00.000Z',
-    };
-    const service = new ReconciliationService(
-      { network: 'testnet' } as any,
-      { fetchPaidPayments: jest.fn().mockResolvedValue([payment]) } as any,
-      { recordExternalCall: jest.fn(), recordError: jest.fn() } as any,
+  it('alerts when Horizon reports a divergent confirmed payment amount', async () => {
+    const { service, metrics, sentry } = createService(
+      [makePayment()],
+      { 'tx-1': [successfulPaymentOperation('9.5000000')] },
     );
-    (service as any).server = {
-      transactions: () => ({ transaction: () => ({ call: jest.fn().mockResolvedValue({ successful: true }) }) }),
-      operations: () => ({
-        forTransaction: () => ({
-          limit: () => ({
-            call: jest.fn().mockResolvedValue({
-              records: [{
-                type: 'payment',
-                from: 'GFROM',
-                to: 'GTO',
-                asset_type: 'credit_alphanum4',
-                asset_code: 'USDC',
-                asset_issuer: 'GISSUER_B',
-                amount: '5.0000000',
-              }],
-            }),
-          }),
-        }),
-      }),
-    };
 
-    const comparison = await (service as any).comparePaymentTotals('run-3');
-    expect(comparison.payments.unresolvedCount).toBe(1);
-    expect(comparison.payments.observedCount).toBe(0);
+    const report = await service.runReconciliation(10);
+
+    expect(report.totalsComparison?.payments).toEqual({
+      expectedCount: 1,
+      observedCount: 1,
+      countDiscrepancy: 0,
+      expectedTotalAmount: '100000000',
+      observedTotalAmount: '95000000',
+      amountDiscrepancy: '5000000',
+      exceedsThreshold: true,
+    });
+    expect(report.alert?.severity).toBe('critical');
+    expect(metrics.setReconciliationDriftActive).toHaveBeenCalledWith(1);
+    expect(sentry.captureMessage).toHaveBeenCalledWith(
+      '[reconciliation] Critical payment discrepancy detected',
+      'fatal',
+      expect.objectContaining({
+        details: expect.stringContaining('Amount discrepancy: 5000000'),
+      }),
+    );
+  });
+
+  it('counts a DB-paid transaction missing from Horizon as drift', async () => {
+    const { service, metrics } = createService([makePayment()], {}, ['tx-1']);
+
+    const report = await service.runReconciliation(10);
+
+    expect(report.totalsComparison?.payments).toEqual({
+      expectedCount: 1,
+      observedCount: 0,
+      countDiscrepancy: 1,
+      expectedTotalAmount: '100000000',
+      observedTotalAmount: '0',
+      amountDiscrepancy: '100000000',
+      exceedsThreshold: true,
+    });
+    expect(report.alert?.severity).toBe('critical');
+    expect(metrics.setReconciliationDriftActive).toHaveBeenCalledWith(1);
+  });
+});
+
+describe('ReconciliationService (BE-124)', () => {
+  let service: ReconciliationService;
+
+  const config = {
+    network: 'testnet',
+    reconciliationBatchSize: 50,
+    reconciliationDriftCountThreshold: 5,
+    reconciliationDriftAmountThresholdStroops: '0',
+    reconciliationConsecutiveFailureAlertThreshold: 3,
+  };
+
+  const supabase = {
+    fetchPendingEscrows: jest.fn(),
+    fetchPendingPayments: jest.fn(),
+    fetchPaidPayments: jest.fn(),
+  };
+
+  const metrics = {
+    recordExternalCall: jest.fn(),
+    recordError: jest.fn(),
+    setReconciliationDriftActive: jest.fn(),
+    setReconciliationConsecutiveFailures: jest.fn(),
+  };
+
+  const sentry = {
+    captureMessage: jest.fn(),
+    captureException: jest.fn(),
+  };
+
+  const runRepository = {
+    save: jest.fn().mockResolvedValue(undefined),
+    countConsecutiveIncompleteRuns: jest.fn().mockResolvedValue(0),
+    listRuns: jest.fn(),
+    findById: jest.fn(),
+  };
+
+  beforeEach(() => {
+    jest.clearAllMocks();
+
+    supabase.fetchPendingEscrows.mockResolvedValue([]);
+    supabase.fetchPendingPayments.mockResolvedValue([]);
+    supabase.fetchPaidPayments.mockResolvedValue([]);
+
+    service = new ReconciliationService(
+      config as unknown as AppConfigService,
+      supabase as unknown as SupabaseService,
+      metrics as unknown as MetricsService,
+      runRepository as unknown as ReconciliationRunRepository,
+      sentry as unknown as SentryService,
+    );
+  });
+
+  describe('clean run', () => {
+    it('classifies as success, persists a summary, and raises no alert', async () => {
+      const report: ReconciliationReport = await service.runReconciliation(10);
+
+      expect(report.alert).toBeUndefined();
+      expect(report.totalsComparison?.payments.exceedsThreshold).toBe(false);
+
+      expect(runRepository.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'success',
+          driftExceeded: false,
+          escrowsProcessed: 0,
+          paymentsProcessed: 0,
+        }),
+      );
+      expect(sentry.captureMessage).not.toHaveBeenCalled();
+      expect(metrics.setReconciliationDriftActive).toHaveBeenCalledWith(0);
+    });
+  });
+
+  describe('drift over threshold', () => {
+    it('classifies as drift, raises a critical alert, and persists drift detail', async () => {
+      // Simulate an observed payment total that diverges from the DB.
+      (service as unknown as {
+        comparePaymentTotals: () => Promise<unknown>;
+      }).comparePaymentTotals = jest.fn().mockResolvedValue({
+        payments: {
+          expectedCount: 100,
+          observedCount: 80,
+          countDiscrepancy: 20,
+          expectedTotalAmount: '1000000',
+          observedTotalAmount: '900000',
+          amountDiscrepancy: '100000',
+          exceedsThreshold: true,
+        },
+      });
+
+      const report: ReconciliationReport = await service.runReconciliation(10);
+
+      expect(report.alert).toBeDefined();
+      expect(report.alert?.severity).toBe('critical');
+
+      expect(metrics.recordError).toHaveBeenCalledWith(
+        'reconciliation',
+        'critical_drift',
+      );
+      expect(sentry.captureMessage).toHaveBeenCalledWith(
+        expect.stringContaining('Critical payment discrepancy'),
+        'fatal',
+        expect.objectContaining({ runId: report.runId }),
+      );
+
+      expect(runRepository.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'drift',
+          driftExceeded: true,
+          countDiscrepancy: 20,
+          amountDiscrepancy: '100000',
+          alertSeverity: 'critical',
+        }),
+      );
+      expect(metrics.setReconciliationDriftActive).toHaveBeenCalledWith(1);
+    });
+
+    it('under the threshold classifies as success with no alert', async () => {
+      (service as unknown as {
+        comparePaymentTotals: () => Promise<unknown>;
+      }).comparePaymentTotals = jest.fn().mockResolvedValue({
+        payments: {
+          expectedCount: 10,
+          observedCount: 7,
+          countDiscrepancy: 3,
+          expectedTotalAmount: '1000',
+          observedTotalAmount: '1000',
+          amountDiscrepancy: '0',
+          exceedsThreshold: false,
+        },
+      });
+
+      const report: ReconciliationReport = await service.runReconciliation(10);
+
+      expect(report.alert).toBeUndefined();
+      expect(runRepository.save).toHaveBeenCalledWith(
+        expect.objectContaining({ status: 'success' }),
+      );
+      expect(sentry.captureMessage).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('run failure', () => {
+    it('persists a failed summary and alerts when consecutive failures reach the threshold', async () => {
+      // Three most recent runs are all failed/skipped.
+      runRepository.countConsecutiveIncompleteRuns.mockResolvedValue(3);
+
+      await service.recordFailedRun('Horizon unavailable');
+
+      expect(runRepository.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'failed',
+          failureReason: 'Horizon unavailable',
+        }),
+      );
+
+      expect(metrics.recordError).toHaveBeenCalledWith(
+        'reconciliation',
+        'consecutive_failures',
+      );
+      expect(sentry.captureMessage).toHaveBeenCalledWith(
+        expect.stringContaining('3 consecutive failed/skipped run(s)'),
+        'warning',
+        expect.objectContaining({ consecutiveFailures: 3, threshold: 3 }),
+      );
+    });
+
+    it('does not alert when the streak is below the threshold', async () => {
+      runRepository.countConsecutiveIncompleteRuns.mockResolvedValue(2);
+
+      await service.recordFailedRun('temporary glitch');
+
+      expect(metrics.recordError).not.toHaveBeenCalledWith(
+        'reconciliation',
+        'consecutive_failures',
+      );
+      expect(sentry.captureMessage).not.toHaveBeenCalled();
+    });
+
+    it('alerts only once per streak', async () => {
+      runRepository.countConsecutiveIncompleteRuns.mockResolvedValue(3);
+
+      await service.recordFailedRun('failure 1');
+      await service.recordFailedRun('failure 2');
+
+      expect(
+        sentry.captureMessage.mock.calls.filter(([msg]) =>
+          String(msg).includes('consecutive failed/skipped'),
+        ),
+      ).toHaveLength(1);
+    });
+
+    it('records skipped runs the same way', async () => {
+      runRepository.countConsecutiveIncompleteRuns.mockResolvedValue(3);
+
+      await service.recordSkippedRun('Previous run still in progress');
+
+      expect(runRepository.save).toHaveBeenCalledWith(
+        expect.objectContaining({
+          status: 'skipped',
+          skippedReason: 'Previous run still in progress',
+        }),
+      );
+      expect(sentry.captureMessage).toHaveBeenCalledWith(
+        expect.stringContaining('3 consecutive'),
+        'warning',
+        expect.anything(),
+      );
+    });
+
+    it('resets the consecutive-failure alert once a run completes', async () => {
+      runRepository.countConsecutiveIncompleteRuns
+        .mockResolvedValueOnce(3) // failed streak
+        .mockResolvedValueOnce(3) // second failure in same streak
+        .mockResolvedValueOnce(0); // clean run after
+
+      await service.recordFailedRun('failure 1');
+      await service.recordFailedRun('failure 2');
+      await service.runReconciliation(10);
+
+      expect(runRepository.save).toHaveBeenLastCalledWith(
+        expect.objectContaining({ status: 'success' }),
+      );
+
+      // A fresh streak re-triggers the alert.
+      runRepository.countConsecutiveIncompleteRuns.mockResolvedValue(3);
+      await service.recordFailedRun('failure 3');
+      expect(sentry.captureMessage).toHaveBeenCalledWith(
+        expect.stringContaining('consecutive failed/skipped'),
+        'warning',
+        expect.anything(),
+      );
+    });
+  });
+
+  describe('buildDriftDetails', () => {
+    it('collapses non-actionable records to NoOp', () => {
+      const report = {
+        runId: 'r1',
+        escrows: {
+          results: [
+            {
+              id: 'e1',
+              onChainState: 'non_existent',
+              previousDbStatus: 'pending',
+              resolvedDbStatus: null,
+              action: ReconciliationAction.Flagged,
+              irreconcilable: true,
+              irreconcilableReason: 'account missing',
+            },
+            {
+              id: 'e2',
+              onChainState: 'active',
+              previousDbStatus: 'active',
+              resolvedDbStatus: 'active',
+              action: ReconciliationAction.NoOp,
+            },
+          ],
+        },
+        payments: { results: [] },
+      } as unknown as ReconciliationReport;
+
+      const details = (service as unknown as {
+        buildDriftDetails: (report: ReconciliationReport) => unknown[];
+      }).buildDriftDetails(report);
+
+      expect(details).toHaveLength(1);
+      expect(details[0]).toEqual(
+        expect.objectContaining({
+          entityType: 'escrow',
+          id: 'e1',
+          action: ReconciliationAction.Flagged,
+          irreconcilableReason: 'account missing',
+        }),
+      );
+    });
   });
 });

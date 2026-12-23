@@ -15,9 +15,7 @@ Companion docs:
 - [MAINNET-PROMOTION-AND-GOVERNANCE.md](./MAINNET-PROMOTION-AND-GOVERNANCE.md) — mainnet launch evidence, multisig protocol, and rollback criteria.
 - [MVP-CONTRACT-SCOPE.md](./MVP-CONTRACT-SCOPE.md) — what is deliberately on-chain vs deferred.
 - [RUNTIME-CONFIG-MATRIX.md](./RUNTIME-CONFIG-MATRIX.md) — environment/config drift that affects whether "Live" flows actually work in your environment.
-- [adr/README.md](./adr/README.md) — architecture decision records: the non-obvious decisions behind this map (self-custody, testnet-first, Supabase as system of record, this status vocabulary) and when a new one is required.
-- [CI-TOKEN-PERMISSIONS.md](./CI-TOKEN-PERMISSIONS.md) — least-privilege `GITHUB_TOKEN` policy for workflow and job permissions.
-- [../CONTRIBUTING.md](../CONTRIBUTING.md) — issue templates, the label vocabulary, and the ADR workflow.
+- [FEATURE-FLAGS.md](./FEATURE-FLAGS.md) — how to name, add, change, and remove feature flags, and how they relate to network safety gates and the on-chain emergency allowlist.
 
 ## Status legend
 
@@ -84,7 +82,7 @@ Next.js 15 app. Base URL via `NEXT_PUBLIC_QUICKEX_API_URL` (`src/lib/api.ts`), d
 | Notification center | `src/app/notifications`, `src/components/NotificationCenterProvider.tsx` | **Partial** | UI is real but state is localStorage-only; not fed by the backend `notifications` module. |
 | Webhook management | `src/app/webhooks` → backend `notifications` | **Live** | Full webhook CRUD/logs/redeliver/signature-verify family. |
 | Developer settings (API keys) | `src/app/settings/developer` → backend `api-keys` | **Live** | Key CRUD, usage, rotate. |
-| Profile settings | `src/app/settings` → backend `usernames` | **Live** | Profile settings persist to the backend via the real profile update endpoint. Concurrent edits are handled optimistically: the client applies the change locally, sends it with the last-known version, and reconciles on conflict by refetching and surfacing a stable conflict state rather than silently overwriting. |
+| Profile settings | `src/app/settings`  backend `usernames` | **Live** | Real `GET /profile?username=&publicKey=` and `PUT /profile`; ownership verified server-side. Backend has no wallet auth yet, so the wallet key travels in the request. |
 | Team management | `src/app/settings/teams` | **Mocked** | In-memory member list and a hardcoded "admin" role; no backend module exists for teams. |
 | Admin — system health | `src/components/admin/SystemHealth.tsx` → backend `health` | **Live** | `GET /health`. |
 | Admin — feature flags & audit logs | `src/components/admin/*` → backend `feature-flags`, `audit` | **Partial** | Endpoints are real but called with **no auth header**, and the backend controllers are unguarded (mismatch #7 — known security gap). The flags UI fails closed in loading and fetch-error states: no toggles render in either state, asserted in `src/components/__tests__/NetworkSafetyGates.test.tsx`. |
@@ -103,13 +101,8 @@ NestJS app, ~38 modules wired in `src/app.module.ts`. Supabase (40 migrations) a
 | Payment links (metadata, status, bulk, recurring, scam alerts) | `src/links` | **Live** | Recurring endpoints have no client consumer yet. |
 | Merchant accepted assets and settlement preference | `src/links/merchant-payment-preferences.*` | **Experimental** | `GET/PUT /merchant/payment-preferences`; signed wallet authorization, five-minute expiry, optimistic versioning, 24-hour idempotency, database constraints and atomic update. Testnet only and gated by `merchant.payment_preferences`; preference is a requested-asset default, not an automatic conversion or settlement instruction. Migration `20261017000000`; paired rollback is in `supabase/migrations/rollback`. |
 | Transactions (Horizon-backed, compose/build/simulate) | `src/transactions` | **Live** | Compose/simulate writes are **Experimental** (flag-gated, see below). `build` is a compatibility alias of `compose`. |
-| Transaction submission, confirmation & retry orchestration | `src/transactions` (`submission`/`confirmation` services) | **Experimental** | `POST /transactions/submit` accepts a signed XDR, enforces idempotency via `Idempotency-Key`, and returns stable error codes (`DUPLICATE_TRANSACTION`, `TRANSACTION_EXPIRED`, `MALFORMED_XDR`, `UNAUTHORIZED`, `DEPENDENCY_UNAVAILABLE`). Confirmation polls Horizon with bounded backoff and retries only on transient failures; mainnet submission is gated by the `mainnet.transaction_submission` flag (disabled by default). Metrics/logs emit tx hash, status, latency, and attempt count without secrets. |
-| Recent payments | `src/payments` → dashboard `src/hooks/activityFeedApi.ts` | **Live** | Dashboard consumes read-only Horizon results with stable cursor pagination, duplicate-page protection, retry/degraded states, optional API-key rate-limit uplift, and privacy-safe request telemetry. Mainnet reads use the configured Horizon network; no signing or funds movement occurs. |
-| Testnet fixture manager | `src/testnet-fixtures` | **Live** | Deterministic, idempotent wallet fixtures: `name -> sha256 -> ed25519 -> account id`, so a fixture name always resolves to the same testnet account. Refuses to run unless `NETWORK=testnet` (checked before any I/O). Per-account failures carry stable codes (`FIXTURE_NETWORK_NOT_TESTNET`, `FIXTURE_INVALID_NAME`, `FIXTURE_DEPENDENCY_UNAVAILABLE`, `FIXTURE_FUNDING_FAILED`) and never abort the set. Metrics: `quickex_testnet_fixture_total` / `quickex_testnet_fixture_duration_seconds`; the fixture name is deliberately not a label. Self-custody preserved: reads balances and asks friendbot to create throwaway accounts, never signs for a user. See [TEST-FIXTURES-AND-CAPACITY.md](TEST-FIXTURES-AND-CAPACITY.md). |
-| Support bundle | `src/support-bundle` | **Live** | `GET /api/admin/support/bundle` (admin scope). Redaction is asserted against the serialized bytes, not per field: secret keys, public keys and JWTs are sanitized in error summaries, actor names and request ids; email actors become `[REDACTED]`; request ids are opt-in. Capacity budgets: assembly < 500 ms, `recent_errors` capped at 50, and a sub-linear scaling check that catches an accidental N+1. Degrades to empty collections rather than throwing during an incident. Privacy, access, retention and escalation are documented in [SUPPORT-BUNDLE-PRIVACY-AND-ACCESS.md](./SUPPORT-BUNDLE-PRIVACY-AND-ACCESS.md). |
-| Payment-journey regression suite | `app/backend/test/payment-journey.int.spec.ts` | **Live** | Pins the contract -> backend -> client path across the boundary no single type system spans. Parses the `deposit` argument list from `app/contract/contracts/quickex/src/lib.rs` at test time so ABI drift fails in CI rather than on-chain, decodes the assembled XDR back into its contract id/method/arg count, and covers the failure modes (unknown account, simulation error, restore-required, RPC outage, idempotent replay, idempotency-key reuse, payload limits). |
-| DTO and cursor fuzz coverage | `app/backend/test/fuzz/quickex.fuzz.spec.ts` | **Live** | Property-based (fast-check, seeded `0x286`) coverage of DTO validation and pagination cursors. Asserts safety properties rather than examples: validation never throws on arbitrary payloads, accepted values stay inside documented bounds, a malformed cursor yields a stable `null` instead of a 500, and `paginateResult` never returns more rows than the limit or a cursor the next call cannot decode. |
-| Stellar (verified assets, path payments, quotes) | `src/stellar` | **Partial** | Assets and path previews are Live; the quote **preflight is a stub that always reports feasible** (`quote.service.ts` L141). |
+| Recent payments | `src/payments` | **Live** | Thin controller over `HorizonService.getPayments`; no client consumer yet. |
+| Stellar (verified assets, path payments, quotes) | `src/stellar` | **Live** | Assets, path previews, and quote preflight path feasibility checks are Live. |
 | Analytics (report, export, time-series) | `src/analytics` | **Live** | — |
 | API keys | `src/api-keys` | **Live** | Scope-to-route-family mapping, read/write access, required environment, and admin-only operations are published in [API-KEY-SCOPE-MATRIX.md](./API-KEY-SCOPE-MATRIX.md), checked against the guards/route metadata. |
 | Notifications & webhooks | `src/notifications` | **Live** | Disabled in local dev (local Supabase check in `app.module.ts`). |
@@ -137,7 +130,7 @@ NestJS app, ~38 modules wired in `src/app.module.ts`. Supabase (40 migrations) a
 
 ## Mobile (`app/mobile`)
 
-Expo/React Native app, 25 screens in `app/mobile/app`. ⚠️ All "Live" rows are subject to base-URL drift: services default to `localhost:3000` (frontend's port) and `payment-confirmation.tsx` falls back to `api.quickex.com` (wrong TLD) — set `EXPO_PUBLIC_API_URL` explicitly (mismatch #4).
+Expo/React Native app, 25 screens in `app/mobile/app`. **`app/mobile/app` is the routing authority**: user-reachable screens must be expo-router routes there (or components imported by those routes). The legacy `app/mobile/src/screens` tree and its exclusive receipt/build-metadata UI were removed because expo-router never referenced them. Shared implementation belongs under `app/mobile/components` or supporting `src` modules and must be imported by a routed screen. ⚠️ All "Live" rows are subject to base-URL drift: services default to `localhost:3000` (frontend's port) and `payment-confirmation.tsx` falls back to `api.quickex.com` (wrong TLD) — set `EXPO_PUBLIC_API_URL` explicitly (mismatch #4).
 
 | Flow | Owning module | Status | Notes |
 |---|---|---|---|
@@ -151,8 +144,8 @@ Expo/React Native app, 25 screens in `app/mobile/app`. ⚠️ All "Live" rows ar
 | Offline action queue | `services/offline-queue.ts` | **Live** | Queue machinery backed by AsyncStorage; full scenario test coverage in `__tests__/offline-background-restart.test.ts`. |
 | Offline, background & restart resilience | `services/offline-queue.ts`, `services/background-sync.ts`, `services/wallet-session.ts` | **Live** | End-to-end scenario test coverage for offline queuing, background sync constraints, and app-restart recovery. |
 | Contacts, security center, wallet session, local data | `services/contacts.ts`, `services/security*.ts`, `services/wallet-session.ts` | **Live** | Deliberately device-local (AsyncStorage/SecureStore); no backend sync by design. |
-| Push notification token lifecycle | `services/push-notifications.ts` | **Live** | Registration, rotation, and revocation with offline fallback. |
-| Share receipt | `src/screens/ReceiptScreen.tsx` | **Live** | Builds a *web* share URL; does not consume the backend `GET /v1/receipts/*` API (which has no client consumer yet). |
+| Share receipt | `app/transaction/[id].tsx`, `services/receipts.ts` | **Live** | The routed transaction detail builds shareable receipt text/link and can export receipt artwork. It hydrates receipt data through the live mobile service when route params/cache are incomplete; backend receipt persistence is still **Partial** as noted above. |
+| Build diagnostics | `app/settings.tsx`, `src/config/build.ts` | **Live** | The routed Settings screen exposes version, build metadata, environment, Stellar network and build tag. This replaces the unreachable legacy `BuildMetadataPanel`. |
 | Debug screens (deep-link, notification, offline-queue inspector, QA checklist) | `app/*-debug.tsx`, `app/qa-smoke-checklist.tsx` | **Experimental** | Developer tooling; hidden in production+mainnet builds. |
 
 ## CI & Developer Tooling
@@ -170,15 +163,15 @@ Monolithic Soroban contract `QuickexContract` (`contracts/quickex/src/lib.rs`). 
 
 | Capability | Owning module | Status | Notes |
 |---|---|---|---|
-| Escrow deposit / withdraw / commitments | `src/escrow.rs`, `src/commitment.rs`, `src/escrow_id.rs` | **Live** | Testnet only; extensive test suite (unit, fuzz, bench, upgrade). Complete state machine with all valid transitions: Created→Pending→Spent, Created→Pending→Refunded, Created→Pending→Disputed→Spent/Refunded. |
+| Escrow deposit / withdraw / commitments | `src/escrow.rs`, `src/commitment.rs`, `src/escrow_id.rs` | **Live** | Testnet only; extensive test suite (unit, fuzz, bench, upgrade). Includes `deposit_multi_sig`, the M-of-N deposit variant. |
+| Batch escrow (`batch_create` / `batch_release` / `batch_refund`) | `src/batch.rs`, `src/escrow.rs`, `src/lib.rs` | **Live** | Testnet only; up to `MAX_BATCH_SIZE` (20) items per call, each item reported individually via `BatchItemResult`. Items route through the *same* `deposit_item`/`withdraw_item`/`refund_item` bodies as the single-item flows, so per-owner debits, escrow invariants, fees, events, and hooks all behave identically. Per-item `nonce`/`valid_until` are domain-separated from the single-item flows (and from each other), and `authorize_distinct` signs every distinct address exactly once per call. |
+| M-of-N multi-arbiter escrow disputes | `src/escrow.rs`, `src/dispute_quorum.rs` | **Live** (contract) / **not surfaced in UI** | `deposit_multi_sig` is the only entrypoint that sets `arbiters` + `arbiter_threshold`; `vote_for_dispute`, `resolve_dispute_multi_sig`, and `resolve_dispute_timeout` are reachable end-to-end from it. Admin-configurable quorum is frozen per dispute at open time; the client (`mainnet.dispute_actions`) is still flag-gated. |
 | Fee routing (basis points, per-asset overrides) | `src/fee` modules | **Live** | Static fees only. |
 | Pause policy, emergency mode, admin/roles | `src/admin.rs`, `src/pause_policy.rs` | **Live** | Emergency mode is irreversible by design. |
 | `create_escrow` counter endpoint | `src/lib.rs` (`create_escrow`) | **Mocked** | Only increments a counter; `_from`/`_to`/`_amount` params are reserved and ignored. |
 | Oracle-priced dynamic fees | `src/oracle.rs` | **Mocked** | Explicit MVP stub; fees fall back to static basis points (deferred per scope doc). |
-| X-Ray proof verification (`verify_proof`, `create_xray_commitment`) | `src/zk_verifier.rs` | **Experimental** | Testnet MVP stub (issue #456). `verify_proof(commitment: BytesN<32>, proof: Bytes) -> bool` is implemented with unit tests, but it checks a **SHA-256 hash-commitment opening** (version `0x01`), **not a zero-knowledge proof**: submitting the proof reveals the amount and blinding factor. Pure view: no storage, auth, or events. Not yet wired into deposit/withdraw or any backend route. Groth16/BLS12-381 is reserved as proof version `0x02`. Format: [ZK-PROOF-SPEC.md](../app/contract/docs/ZK-PROOF-SPEC.md). |
-| Custom nonces/signatures, dispute arbitration, on-chain X-Ray privacy, hook registry | — | **Experimental** | Deliberately deferred out of MVP scope; partial primitives exist (privacy level storage, nonce checks, the `verify_proof` hash-commitment stub above) but are not product-complete. Amounts and senders are **not** hidden on-chain today. |
-| M-of-N multisig governance | `.kiro/specs/governance-model-v1`, `app/contract/contracts/quickex/src/admin.rs` | **Live** | Production-ready role split and threshold-based governance controls are documented and aligned with the deployment playbook; admin, deployer, operator, and pauser responsibilities are separated, with governance action events and rehearsal artifacts captured. |
-| Upgrade rehearsal and emergency drill evidence | `app/contract/scripts/testnet-upgrade-rehearsal.sh`, `app/contract/docs/TESTNET_UPGRADE_REHEARSAL.md` | **Live** | Automated pre/post contract metadata capture, local upgrade invariant checks, and rehearsal artifacts are recorded for release governance and emergency rollback drills. |
+| Custom nonces/signatures, on-chain X-Ray privacy, hook registry | — | **Experimental** | Deliberately deferred out of MVP scope; partial primitives exist (privacy level storage, nonce checks) but are not product-complete. |
+| M-of-N multisig governance | `.kiro/specs/governance-model-v1` | **Experimental** | Requirements-stage spec only; the deployed contract still uses single-admin + role separation. |
 | SAC asset compatibility matrix | `.kiro/specs/sac-asset-compatibility-matrix` | **Experimental** | Spec formalizes existing `SUPPORTED_ASSETS` validation; not yet implemented as specified. |
 
 ## Governance & policy (documentation and enforcement)
@@ -191,7 +184,7 @@ Monolithic Soroban contract `QuickexContract` (`contracts/quickex/src/lib.rs`). 
 
 ## Feature-flag gates (Experimental switchboard)
 
-Defaults from `app/backend/src/feature-flags/feature-flags.service.ts`:
+Defaults from `app/backend/src/feature-flags/feature-flags.service.ts`. Before adding, changing, or removing a flag, read [FEATURE-FLAGS.md](./FEATURE-FLAGS.md) for naming, review rules, and cleanup policy.
 
 | Flag | Default | Gates |
 |---|---|---|
@@ -214,11 +207,11 @@ A separate env-var rollback guard exists at `app/backend/flags.js` (`FEATURE_<NA
 2. **Marketplace bids / real-time updates** — there is no backend or WebSocket server behind them; the frontend generates the data locally.
 3. **Frontend payment signing** — `ActivePaymentState.tsx` produces a fake XDR. No transaction is actually signed or submitted from that state. The review's fee/reserve disclosure only reflects a supplied simulation payload; treat it as **Partial** until a real payment simulation is wired in (see [PAYMENT-REVIEW-COST-DISCLOSURE.md](./PAYMENT-REVIEW-COST-DISCLOSURE.md)).
 4. **Reconciliation results** — observed values mirror expected values, so "everything reconciles" is not evidence of correctness.
-5. **Stellar quote preflight** — always reports feasible; do not treat it as a real feasibility check.
+5. **Stellar quote preflight** — performs path feasibility verification against computed payment routes.
 6. **Mobile escrow registry sync** — 404s today due to the `/api` path prefix (mismatch #1). Fix the path before building on it.
 7. **`admin/feature-flags` and `admin/audit`** — unguarded endpoints; adding guards must land together with auth-header changes in the frontend admin pages (mismatch #7).
 8. **Mainnet anything on-chain** — the contract is not deployed to mainnet and all `mainnet.*` flags default to disabled. Treat all on-chain flows as testnet-only.
-9. **Frontend discovery / teams pages** — pure scaffolding on mock or in-memory data. (Profile settings now persists to the backend; see the Frontend table.)
+9. **Frontend discovery / teams pages** — pure scaffolding on mock or in-memory data. (Profile settings is now live; see above.)
 10. **Everything in `.kiro/specs/`** — requirements documents, not shipped behavior.
 
 ## How to use this map

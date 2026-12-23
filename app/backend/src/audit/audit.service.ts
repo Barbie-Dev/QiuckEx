@@ -1,69 +1,27 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { AuditLog, QueryAuditLogsDto } from './audit.model';
-import { randomUUID, createHash } from 'crypto';
+import { randomUUID } from 'crypto';
+import { isPrivacyDebugPath } from '../privacy/privacy-debug.guard';
 import { SupabaseService } from '../supabase/supabase.service';
 
-/**
- * Audit action recorded whenever an admin background-job enqueue request is
- * evaluated for idempotency. The metadata shape is intentionally limited to
- * non-sensitive identifiers so dedupe decisions stay auditable without
- * leaking secrets or personal data.
- */
-export const ADMIN_JOB_IDEMPOTENCY_AUDIT_ACTION = 'admin.job.enqueue.idempotency';
+const EXCLUDED_AUDIT_ACTIONS = new Set([
+  'privacy.derive-shared-secret',
+  'privacy.decrypt-recipient',
+  'privacy.derive_shared_secret',
+  'privacy.decrypt_recipient',
+]);
 
-/**
- * Default audit-log retention window, in days. Audit rows older than this
- * window are deleted by {@link AuditService.applyRetention}. This value is
- * published in the field-level privacy and retention reference
- * (`docs/privacy/field-inventory.md`); keep the two in sync.
- */
-export const AUDIT_LOG_RETENTION_DAYS = 90;
-
-/**
- * Metadata keys that must never be persisted in audit logs because they hold
- * secrets, signing material, or unnecessary personal data. Any matching key is
- * redacted before the entry is stored or exported.
- */
-export const AUDIT_METADATA_REDACTED_KEYS: readonly string[] = [
-  'password',
-  'passwd',
-  'secret',
-  'token',
-  'accessToken',
-  'refreshToken',
-  'apiKey',
-  'authorization',
-  'cookie',
-  'signature',
-  'privateKey',
-  'cardNumber',
-  'cvv',
-  'ssn',
-  'email',
-  'phone',
-];
-
-const REDACTED_PLACEHOLDER = '[redacted]';
-=======
-
-export interface AdminJobIdempotencyAuditInput {
-  /** Logical operation, e.g. `reconcile` or `cleanup`. */
-  operation: string;
-  /** Resource the operation targets, e.g. `orders` or `sessions`. */
-  resource: string;
-  /** Stable hash of the request parameters (never the raw parameters). */
-  parameterHash: string;
-  /** Whether an existing run was reused instead of starting a new one. */
-  reused: boolean;
-  /** Identifier of the run that was reused, when applicable. */
-  reusedJobId?: string;
-  /** Identifier of the newly created run, when applicable. */
-  jobId?: string;
-  /** Scoped idempotency key supplied by the caller, when present. */
-  idempotencyKey?: string;
-  /** Human-readable reason for the dedupe decision. */
-  reason?: string;
-}
+const SENSITIVE_AUDIT_KEYS = new Set([
+  'privatekey',
+  'private_key',
+  'privatekeypem',
+  'private_key_pem',
+  'recipientviewprivatekeypem',
+  'recipient_view_private_key_pem',
+  'secretkey',
+  'secret_key',
+  'stellar_secret_key',
+]);
 
 @Injectable()
 export class AuditService {
@@ -166,12 +124,23 @@ export class AuditService {
     metadata?: Record<string, unknown>,
     requestId?: string,
   ): Promise<void> {
+    // #1215: Exclude stealth debug derive/decrypt operations from audit capture
+    if (
+      EXCLUDED_AUDIT_ACTIONS.has(action.toLowerCase()) ||
+      isPrivacyDebugPath(action) ||
+      isPrivacyDebugPath(target)
+    ) {
+      return;
+    }
+
+    const sanitizedMetadata = this.sanitizeMetadata(metadata);
+
     const entry: AuditLog = {
       id: randomUUID(),
       actor,
       action,
       target,
-      metadata: AuditService.redactMetadata(metadata),
+      metadata: sanitizedMetadata,
       requestId,
       createdAt: new Date(),
     };
@@ -200,27 +169,32 @@ export class AuditService {
     }
   }
 
-  async logScopeChange(params: {
-    actor: string;
-    keyId: string;
-    before: string[];
-    after: string[];
-    success: boolean;
-    requestId?: string;
-    reason?: string;
-  }): Promise<void> {
-    const { actor, keyId, before, after, success, requestId, reason } = params;
-    const metadata: Record<string, unknown> = {
-      keyId,
-      beforeScopes: [...before],
-      afterScopes: [...after],
-      outcome: success ? 'success' : 'failure',
-    };
-    if (reason) {
-      metadata.reason = reason;
+  private sanitizeMetadata(
+    metadata?: Record<string, unknown>,
+  ): Record<string, unknown> | undefined {
+    if (!metadata || typeof metadata !== 'object') {
+      return metadata;
     }
 
-    await this.log(actor, 'api_key.scopes.update', keyId, metadata, requestId);
+    const sanitized: Record<string, unknown> = {};
+    for (const [key, value] of Object.entries(metadata)) {
+      const lowerKey = key.toLowerCase();
+      if (SENSITIVE_AUDIT_KEYS.has(lowerKey)) {
+        sanitized[key] = '[REDACTED_PRIVATE_KEY]';
+      } else if (
+        typeof value === 'string' &&
+        /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----/i.test(value)
+      ) {
+        sanitized[key] = '[REDACTED_PRIVATE_KEY]';
+      } else if (value && typeof value === 'object' && !Array.isArray(value)) {
+        sanitized[key] = this.sanitizeMetadata(
+          value as Record<string, unknown>,
+        );
+      } else {
+        sanitized[key] = value;
+      }
+    }
+    return sanitized;
   }
 
   async query(dto: QueryAuditLogsDto) {

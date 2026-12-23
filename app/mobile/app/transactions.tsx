@@ -34,12 +34,6 @@ const fileSystemCompat = FileSystem as typeof FileSystem & {
   };
 };
 
-/**
- * Placeholder account used when no accountId is passed via route params.
- */
-const DEMO_ACCOUNT_ID =
-  "GAAZI4TCR3TY5OJHCTJC2A4QSY6CJWJH5IAJTGKIN2ER7LBNVKOCCWN";
-
 const STATUS_FILTERS = ["All", "Success", "Pending"] as const;
 
 function getAssetCode(asset: string): string {
@@ -153,13 +147,25 @@ const skeleton = StyleSheet.create({
 export default function TransactionsScreen() {
   const router = useRouter();
   const { theme } = useTheme();
-  const { currentAccountId } = useNotifications();
+  const { currentAccountId, isHydrated } = useNotifications();
   const params = useLocalSearchParams<{ accountId?: string }>();
-  const accountId = (
-    params.accountId ??
-    currentAccountId ??
-    DEMO_ACCOUNT_ID
-  ).trim();
+
+  // Resolution order: an explicit route param always wins; otherwise the
+  // account comes from wallet state, which is only meaningful once the
+  // notification context has hydrated (`currentAccountId` is null before
+  // that, meaning "not resolved yet" rather than "no account").
+  //
+  // There is deliberately no hardcoded fallback here. Substituting a fixture
+  // account made this screen render a real stranger's live payment history to
+  // a user whose wallet had not loaded yet — wrong, and a data leak. An
+  // explicit empty state is the correct answer when there is no account.
+  const routeAccountId = (params.accountId ?? "").trim();
+  const accountId =
+    routeAccountId || (isHydrated ? (currentAccountId ?? "").trim() : "");
+  const hasAccount = accountId.length > 0;
+  // Wallet state has not resolved yet and no account was passed explicitly:
+  // stay in a loading state rather than falling through to the empty prompt.
+  const awaitingWallet = routeAccountId.length === 0 && !isHydrated;
 
   const [searchQuery, setSearchQuery] = React.useState("");
   const deferredQuery = React.useDeferredValue(searchQuery);
@@ -244,40 +250,20 @@ export default function TransactionsScreen() {
     dateFrom.trim().length > 0 ||
     dateTo.trim().length > 0;
 
-  const shortAccount = `${accountId.slice(0, 6)}…${accountId.slice(-4)}`;
+  const shortAccount = hasAccount
+    ? `${accountId.slice(0, 6)}…${accountId.slice(-4)}`
+    : "";
 
-  const renderItem = ({
-    item,
-    index,
-  }: ListRenderItemInfo<TransactionItemType>) => {
-    const previousItem = filteredTransactions[index - 1];
-    const startsDay =
-      index === 0 ||
-      !previousItem ||
-      getDayKey(item.timestamp) !== getDayKey(previousItem.timestamp);
-
-    return (
-      <View style={styles.timelineEntry}>
-        <View style={styles.timelineRail}>
-          <View style={[styles.timelineLine, { backgroundColor: theme.border }]} />
-          <View
-            style={[
-              styles.timelineDot,
-              { backgroundColor: theme.primary, borderColor: theme.surface },
-            ]}
-          />
-        </View>
-        <View style={styles.timelineContent}>
-          {startsDay ? (
-            <Text style={[styles.timelineDate, { color: theme.textMuted }]}>
-              {formatTimelineDate(item.timestamp)}
-            </Text>
-          ) : null}
-          <TransactionItem item={item} accountId={accountId} />
-        </View>
-      </View>
-    );
-  };
+  const renderItem = React.useCallback(
+    ({ item }: ListRenderItemInfo<TransactionItemType>) => (
+      <TransactionItem
+        item={item}
+        accountId={accountId}
+        testID="transaction-row"
+      />
+    ),
+    [accountId],
+  );
 
   const handleExport = React.useCallback(async () => {
     if (filteredTransactions.length === 0) {
@@ -356,7 +342,10 @@ export default function TransactionsScreen() {
     setDateTo("");
   }, []);
 
-  const ListHeader = (
+  // The header carries the account pill, filters, and export for a resolved
+  // account. Without one there is nothing to filter or export, so it is not
+  // rendered at all — the empty prompt stands alone.
+  const ListHeader = !hasAccount ? null : (
     <View style={styles.listHeader}>
       {/* ── Stale cache banner ── */}
       {staleCache ? (
@@ -582,27 +571,34 @@ export default function TransactionsScreen() {
     </View>
   );
 
-  const ListEmpty = loading ? (
-    <View>
-      {[...Array(6)].map((_, i) => (
-        <SkeletonRow key={i} />
-      ))}
-    </View>
-  ) : error ? (
-    <ErrorState message={error} onRetry={refresh} />
-  ) : filtersActive ? (
-    <EmptyState
-      title="No matching transactions"
-      message="Try adjusting your filters or search terms."
-      icon="filter-outline"
-    />
-  ) : (
-    <EmptyState
-      title="No transactions yet"
-      message="Payments sent or received to this account will appear here."
-      icon="receipt-outline"
-    />
-  );
+  const ListEmpty =
+    awaitingWallet || loading ? (
+      <View>
+        {[...Array(6)].map((_, i) => (
+          <SkeletonRow key={i} />
+        ))}
+      </View>
+    ) : !hasAccount ? (
+      <EmptyState
+        title="Connect a wallet"
+        message="Connect a wallet to see your transaction history."
+        icon="wallet-outline"
+      />
+    ) : error ? (
+      <ErrorState message={error} onRetry={refresh} />
+    ) : filtersActive ? (
+      <EmptyState
+        title="No matching transactions"
+        message="Try adjusting your filters or search terms."
+        icon="filter-outline"
+      />
+    ) : (
+      <EmptyState
+        title="No transactions yet"
+        message="Payments sent or received to this account will appear here."
+        icon="receipt-outline"
+      />
+    );
 
   const ListFooter = hasMore ? (
     <View style={styles.footer}>
@@ -640,12 +636,12 @@ export default function TransactionsScreen() {
         <View style={styles.backBtn} />
       </View>
 
-      {/* ── Transaction List ── */}
+      {/* ── Transaction List (empty prompt when no wallet is connected) ── */}
       <FlashList<TransactionItemType>
         data={filteredTransactions}
         keyExtractor={(item) => item.pagingToken}
         renderItem={renderItem}
-        ListHeaderComponent={ListHeader}
+        ListHeaderComponent={hasAccount ? ListHeader : undefined}
         ListEmptyComponent={ListEmpty}
         ListFooterComponent={ListFooter}
         refreshControl={
@@ -657,6 +653,10 @@ export default function TransactionsScreen() {
         }
         onEndReached={loadMore}
         onEndReachedThreshold={0.8}
+        maintainVisibleContentPosition={{
+          autoscrollToTopThreshold: 100,
+          minIndexForVisible: 0,
+        }}
         estimatedItemSize={88}
         contentContainerStyle={
           (filteredTransactions.length === 0 || error) && !loading

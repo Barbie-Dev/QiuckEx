@@ -90,4 +90,22 @@ test.describe("Accessibility audit @axe", () => {
     });
     expect(violations.filter((item) => ["critical", "serious"].includes(item.impact ?? ""))).toEqual([]);
   });
+
+  test("webhooks has no serious or critical WCAG 2.1 AA violations", async ({ page }, testInfo) => {
+    await page.goto("/webhooks");
+    const violations = await runAxeScan(page, testInfo, {
+      context: "webhooks",
+      tags: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"],
+    });
+    expect(violations.filter((item) => ["critical", "serious"].includes(item.impact ?? ""))).toEqual([]);
+  });
+
+  test("settings has no serious or critical WCAG 2.1 AA violations", async ({ page }, testInfo) => {
+    await page.goto("/settings");
+    const violations = await runAxeScan(page, testInfo, {
+      context: "settings",
+      tags: ["wcag2a", "wcag2aa", "wcag21a", "wcag21aa"],
+    });
+    expect(violations.filter((item) => ["critical", "serious"].includes(item.impact ?? ""))).toEqual([]);
+  });
 });

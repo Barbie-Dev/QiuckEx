@@ -45,8 +45,8 @@ export class ReadyCheckDto {
   @ApiProperty({ example: "supabase" })
   name!: string;
 
-  @ApiProperty({ enum: ["healthy", "degraded", "unhealthy"] })
-  status!: DependencyStatus;
+  @ApiProperty({ enum: ["up", "degraded", "down"] })
+  status!: "up" | "degraded" | "down";
 
   @ApiProperty({ example: "125ms", required: false })
   latency?: string;
@@ -68,8 +68,12 @@ export class ReadyResponseDto {
   @ApiProperty({ example: true })
   ready!: boolean;
 
-  @ApiProperty({ enum: ["healthy", "degraded", "unhealthy"], example: "healthy" })
-  status!: string;
+  @ApiProperty({
+    example: false,
+    description:
+      "True when a critical dependency is degraded (e.g. timed out) but none have hard-failed",
+  })
+  degraded!: boolean;
 
   @ApiProperty({ example: "2024-01-01T00:00:00.000Z", description: "Timestamp of the readiness check" })
   timestamp!: string;

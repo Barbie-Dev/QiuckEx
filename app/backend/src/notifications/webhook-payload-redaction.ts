@@ -179,24 +179,135 @@ export function redactWebhookPayloadArray(
     .map((entry) => redactValue("", entry, 0, new WeakSet<object>()));
 }
 
+/** Maximum persisted response body size, in UTF-8 bytes (INV-19). */
+export const RESPONSE_BODY_MAX_BYTES = 2048;
+
+const TRUNCATION_SUFFIX = "…[truncated]";
+
+/**
+ * Value-shaped credential patterns. These match secrets by what they look like
+ * rather than by the key they sit under, so they catch secrets echoed back in
+ * error text, headers or free-form bodies.
+ */
+const SECRET_VALUE_PATTERNS: readonly RegExp[] = [
+  // JSON Web Tokens (header.payload.signature, base64url, header starts with eyJ).
+  /\beyJ[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\b/g,
+  // Webhook signing secrets.
+  /whsec_[A-Za-z0-9+/=_-]+/g,
+  // Bearer tokens, in headers or prose.
+  /\bBearer\s+[A-Za-z0-9._~+/=-]+/gi,
+  // X-API-Key header or key/value echoes.
+  /\bX-API-Key\b\s*[:=]\s*[^\s,;"'}\]]+/gi,
+  // Stellar secret seeds: S followed by 55 base32 characters.
+  /S[A-Z2-7]{55}/g,
+  // 12- and 24-word mnemonics (lowercase words). Deliberately biased toward
+  // over-redaction: a leaked seed phrase is unrecoverable once stored.
+  /\b(?:[a-z]{3,8} ){11}[a-z]{3,8}\b/g,
+  /\b(?:[a-z]{3,8} ){23}[a-z]{3,8}\b/g,
+];
+
+/** Stellar public keys: G followed by 55 base32 characters. */
+const STELLAR_PUBLIC_KEY_PATTERN = /G[A-Z2-7]{55}/g;
+
+/**
+ * Remove credential-shaped values from free-form text.
+ *
+ * Runs to a fixed point so that a replacement which exposes a new match (for
+ * example, text joined across a removed token) is also removed.
+ */
+export function scrubSecretValues(text: string): string {
+  let current = text;
+  for (let pass = 0; pass < 5; pass += 1) {
+    let next = current;
+    for (const pattern of SECRET_VALUE_PATTERNS) {
+      next = next.replace(pattern, REDACTED);
+    }
+    if (next === current) return current;
+    current = next;
+  }
+  return current;
+}
+
+/**
+ * Truncate full Stellar public keys to `GXXXX...XXXX` for log output. Routing
+ * must keep using the full key; this is for display only.
+ */
+export function truncateStellarPublicKeys(text: string): string {
+  return text.replace(
+    STELLAR_PUBLIC_KEY_PATTERN,
+    (key) => `${key.slice(0, 4)}...${key.slice(-4)}`,
+  );
+}
+
+/** Sanitize a string before it is written to any log line. */
+export function sanitizeLogText(text: string): string {
+  return truncateStellarPublicKeys(scrubSecretValues(text));
+}
+
+/**
+ * Cap a string at `maxBytes` UTF-8 bytes without splitting a multi-byte
+ * character. The truncation marker counts towards the limit.
+ */
+export function capUtf8Bytes(text: string, maxBytes: number): string {
+  const buffer = Buffer.from(text, "utf8");
+  if (buffer.byteLength <= maxBytes) return text;
+
+  const suffixBytes = Buffer.byteLength(TRUNCATION_SUFFIX, "utf8");
+  let end = Math.max(0, maxBytes - suffixBytes);
+  // Step back over UTF-8 continuation bytes (10xxxxxx) to a character boundary.
+  while (end > 0 && (buffer[end] & 0xc0) === 0x80) end -= 1;
+  return `${buffer.subarray(0, end).toString("utf8")}${TRUNCATION_SUFFIX}`;
+}
+
+/**
+ * Recursively sanitize arbitrary JSON-like data, including raw strings.
+ *
+ * Secret-keyed fields are removed, credential-shaped strings are scrubbed at
+ * any depth, and beyond the depth limit the subtree is replaced wholesale, so
+ * nothing below the limit can survive.
+ */
+export function sanitizeDeep(value: unknown, depth = 0): unknown {
+  if (value === null || value === undefined) return value;
+  if (typeof value === "string") return scrubSecretValues(value);
+  if (typeof value === "bigint") return value.toString();
+  if (typeof value === "number" || typeof value === "boolean") return value;
+  if (value instanceof Date) return value.toISOString();
+  if (typeof value !== "object") return "[UNSUPPORTED]";
+  if (depth >= MAX_DEPTH) return "[TRUNCATED]";
+
+  if (Array.isArray(value)) {
+    return value
+      .slice(0, MAX_ARRAY_ITEMS)
+      .map((entry) => sanitizeDeep(entry, depth + 1));
+  }
+
+  const output: Record<string, unknown> = {};
+  for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+    output[key] = isSecretKey(key)
+      ? REDACTED
+      : sanitizeDeep(entry, depth + 1);
+  }
+  return output;
+}
+
 /**
  * Redact an endpoint response body before it is persisted in the delivery log.
  *
- * The body is truncated to the caller's limit after redaction, so the stored
- * record stays small and never retains a secret echoed back by the endpoint.
+ * Structured secrets are removed by key, credential-shaped values are scrubbed
+ * by pattern, and the result is capped at `maxBytes` UTF-8 bytes after
+ * redaction, so the stored record stays small and never retains a secret
+ * echoed back by the endpoint.
  */
 export function redactResponseBody(
   body: string | null | undefined,
-  maxLength: number,
+  maxBytes: number = RESPONSE_BODY_MAX_BYTES,
 ): string | undefined {
   if (body === null || body === undefined) return undefined;
   if (typeof body !== "string") return undefined;
   if (body.trim().length === 0) return undefined;
 
-  const withoutSecrets = stripSecretValues(body);
-  return withoutSecrets.length > maxLength
-    ? `${withoutSecrets.slice(0, maxLength)}…[truncated]`
-    : withoutSecrets;
+  const withoutSecrets = scrubSecretValues(stripSecretValues(body));
+  return capUtf8Bytes(withoutSecrets, maxBytes);
 }
 
 /**
@@ -205,7 +316,7 @@ export function redactResponseBody(
  * Endpoint bodies are not under QuickEx control, so this is a regex sweep over
  * the persisted copy rather than a structural parse. It targets the quoted-key
  * forms (`"api_key":"..."`) that endpoints actually echo; anything it cannot
- * match is still bounded by the caller's truncation.
+ * match is caught by value-pattern scrubbing and the byte cap.
  */
 function stripSecretValues(body: string): string {
   return body.replace(

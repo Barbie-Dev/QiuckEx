@@ -7,7 +7,11 @@
  * **Validates: Requirements 4.6, 12.4**
  */
 
-import { Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import { BeforeApplicationShutdown, Injectable, Logger, OnModuleInit } from '@nestjs/common';
+import {
+  getShutdownDrainTimeoutMs,
+  isDraining,
+} from '../common/shutdown/shutdown-state';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { JobRepository } from './job.repository';
 import { JobRegistry } from './job-registry.service';
@@ -32,7 +36,7 @@ import { DistributedCronLock } from '../common/locks';
  * - Stale job recovery on startup
  */
 @Injectable()
-export class JobExecutor implements OnModuleInit {
+export class JobExecutor implements OnModuleInit, BeforeApplicationShutdown {
   private readonly logger = new Logger(JobExecutor.name);
   private isProcessing = false;
 
@@ -87,6 +91,11 @@ export class JobExecutor implements OnModuleInit {
   @Cron(CronExpression.EVERY_10_SECONDS)
   @DistributedCronLock({ windowMs: 10000 })
   async processDueJobs(): Promise<void> {
+    // Stop polling once shutdown has begun; due jobs stay pending for the next instance.
+    if (isDraining()) {
+      return;
+    }
+
     // Prevent concurrent execution of the same cron job
     if (this.isProcessing) {
       this.logger.debug('Skipping poll - previous execution still in progress');
@@ -108,6 +117,10 @@ export class JobExecutor implements OnModuleInit {
 
       // Process each job
       for (const job of jobs) {
+        if (isDraining()) {
+          this.logger.log('Shutdown in progress; not starting further jobs in this poll');
+          break;
+        }
         try {
           await this.executeJob(job);
         } catch (error) {
@@ -124,6 +137,21 @@ export class JobExecutor implements OnModuleInit {
       );
     } finally {
       this.isProcessing = false;
+    }
+  }
+
+  /**
+   * On shutdown, stop polling and wait for the in-flight poll (and the job
+   * handler it is running) to finish, bounded by SHUTDOWN_DRAIN_TIMEOUT_MS.
+   */
+  async beforeApplicationShutdown(signal?: string): Promise<void> {
+    this.logger.log(`Stopping job polling (signal=${signal ?? 'unknown'})`);
+    const deadline = Date.now() + getShutdownDrainTimeoutMs();
+    while (this.isProcessing && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (this.isProcessing) {
+      this.logger.warn('Job poll still running at shutdown deadline');
     }
   }
 
@@ -317,6 +345,7 @@ export class JobExecutor implements OnModuleInit {
       // Update gauge metrics: running -> pending
       this.metrics.updateJobsRunningCount(job.type, -1);
       this.metrics.updateJobsPendingCount(job.type, 1);
+      this.metrics.incrementJobsRetried(job.type);
 
       this.logger.log(
         `Job ${job.id} scheduled for retry in ${retryDelayMs}ms (type: ${job.type}, attempt: ${newAttempts}/${policy.maxAttempts})`,

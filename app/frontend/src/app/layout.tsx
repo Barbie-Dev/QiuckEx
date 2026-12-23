@@ -9,7 +9,8 @@ import { NotificationCenterProvider } from "@/components/NotificationCenterProvi
 import { ErrorReportingShell } from "@/components/ErrorReportingShell";
 import { ThemeProvider, themeInitScript } from "@/components/ThemeProvider";
 import { BootstrapProvider } from "@/contexts/BootstrapContext";
-import { defaultLocale, getDirection, isLocale } from "@/i18n/config";
+import { FeatureFlagProvider } from "@/contexts/FeatureFlagContext";
+import { ServiceWorkerRegistration } from "@/components/ServiceWorkerRegistration";
 import "./globals.css";
 
 const siteUrl =
@@ -70,10 +71,11 @@ export default async function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
       </head>
       <body className="bg-background text-foreground antialiased">
-        <NextIntlClientProvider locale={locale} messages={messages}>
-          <StagingBanner />
-          <ThemeProvider>
-            <BootstrapProvider>
+        <ServiceWorkerRegistration />
+        <StagingBanner />
+        <ThemeProvider>
+          <BootstrapProvider>
+            <FeatureFlagProvider>
               <NotificationCenterProvider>
                 <EnvGuard>
                   <Header />
@@ -86,7 +88,6 @@ export default async function RootLayout({
                       {children}
                     </main>
                   </ErrorReportingShell>
-                  <OnboardingModal />
 
                   <footer className="container mx-auto border-t border-border px-6 py-12 text-sm text-subtle">
                     <div className="flex flex-col items-center justify-between gap-6 md:flex-row">
@@ -106,9 +107,9 @@ export default async function RootLayout({
                   </footer>
                 </EnvGuard>
               </NotificationCenterProvider>
-            </BootstrapProvider>
-          </ThemeProvider>
-        </NextIntlClientProvider>
+            </FeatureFlagProvider>
+          </BootstrapProvider>
+        </ThemeProvider>
       </body>
     </html>
   );

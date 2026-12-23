@@ -1,10 +1,11 @@
 {
-  "defaultGzipKiB": 450,
-  "routes": {
-    "/": 250,
-    "/dashboard": 450,
-    "/generator": 400,
-    "/marketplace": 400,
-    "/pay": 300
-  }
+  "$schema": "./bundle-budgets.schema.json",
+  "tolerance": 0.05,
+  "budgets": [
+    { "route": "/", "maxBytes": 445000 },
+    { "route": "/pay", "maxBytes": 410000 },
+    { "route": "/generator", "maxBytes": 505000 },
+    { "route": "/dashboard", "maxBytes": 460000 },
+    { "route": "/discovery", "maxBytes": 370000 }
+  ]
 }
