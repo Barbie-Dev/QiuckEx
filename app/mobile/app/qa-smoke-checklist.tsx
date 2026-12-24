@@ -1,3 +1,4 @@
+import { guardDebugScreen } from '../services/network-switch-guard';
 import React, { useState } from "react";
 import { Pressable, ScrollView, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -69,7 +70,7 @@ const CHECKLIST: ChecklistItem[] = [
   },
 ];
 
-export default function QaSmokeChecklistScreen() {
+function QaSmokeChecklistScreen() {
   const { theme } = useTheme();
   const [checked, setChecked] = useState<Set<string>>(new Set());
 
@@ -264,3 +265,5 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
 });
+
+export default guardDebugScreen(QaSmokeChecklistScreen);

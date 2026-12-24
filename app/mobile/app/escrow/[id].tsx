@@ -20,6 +20,8 @@ import {
   type EscrowTimestamp,
 } from "../../services/escrow";
 import { useTheme } from "../../src/theme/ThemeContext";
+import { EscrowStatePanel } from "../../components/escrow/EscrowStatePanel";
+import { fetchEscrowSummary, type EscrowSummary } from "../../services/escrow";
 import type { ThemeTokens } from "../../src/theme/tokens";
 
 export default function EscrowDetailScreen() {
@@ -39,6 +41,22 @@ export default function EscrowDetailScreen() {
           accessibilityRole="button"
           accessibilityLabel="Go back"
         >
+          <Text style={[styles.title, { color: theme.textPrimary }]}>Escrow Detail</Text>
+          <Text style={[styles.id, { color: theme.textSecondary }]}>{escrow?.id ?? params.id}</Text>
+          {loading ? <ActivityIndicator color={theme.textPrimary} /> : null}
+          {error ? <Text style={[styles.error, { color: "#DC2626" }]}>{error}</Text> : null}
+          {escrow ? (
+            <>
+              <View style={[styles.status, { borderColor: theme.border }]}>
+                <Text style={[styles.label, { color: theme.textSecondary }]}>Status</Text>
+                <Text style={[styles.statusValue, { color: theme.textPrimary }]}>{status}</Text>
+              </View>
+              <EscrowStatePanel escrow={escrow} />
+              <DetailRow label="Amount" value={`${escrow.amount} ${escrow.assetCode}`} theme={theme} />
+              <DetailRow label="Depositor" value={escrow.depositor} theme={theme} />
+              <DetailRow label="Beneficiary" value={escrow.beneficiary} theme={theme} />
+              <DetailRow label="Expiry ledger" value={String(escrow.expiryLedger)} theme={theme} />
+            </>
           <Text style={[styles.navActionText, { color: theme.link }]}>← Back</Text>
         </Pressable>
         <Text style={[styles.navTitle, { color: theme.textPrimary }]}>Escrow Detail</Text>

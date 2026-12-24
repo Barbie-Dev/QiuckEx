@@ -59,6 +59,7 @@ export interface EnvironmentContextValue {
   configError: string | null;
   bootstrapSource: 'network' | 'cache' | 'fallback';
 }
+import { resetNetworkScopedState } from '../services/network-switch-guard';
 
 const EnvironmentContext = createContext<EnvironmentContextValue | undefined>(
   undefined,
@@ -215,6 +216,8 @@ export function EnvironmentProvider({ children }: { children: React.ReactNode })
   }, []);
 
   const switchEnvironment = useCallback(
+    async (id: EnvironmentId) => {
+      if (id !== currentId) await resetNetworkScopedState();
     async (id: EnvironmentId, newScope?: string) => {
       setCurrentId(id);
       setMetadata(null);
@@ -240,6 +243,7 @@ export function EnvironmentProvider({ children }: { children: React.ReactNode })
       }
       await loadBootstrapForEnv(id, resolvedScope);
     },
+    [currentId],
     [loadBootstrapForEnv, previewScope],
   );
 

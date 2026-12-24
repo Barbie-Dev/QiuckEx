@@ -39,6 +39,7 @@ import {
 // ── Theme System v2 ──────────────────────────────────────────────────────────
 import { QuickExThemeProvider, useTheme } from "../src/theme/ThemeContext";
 import { invalidateOldCache } from "../services/cache";
+import { runStorageMigrations } from "../services/storage-migrations";
 // Ensure web build or Expo web uses the local backend during development
 if (typeof document !== "undefined" && !(globalThis as any).API_BASE_URL) {
   // Expo web typically runs on localhost; ensure the app hits the backend on port 4000
@@ -109,9 +110,16 @@ function DevPoller() {
 }
 
 export default function RootLayout() {
+  const [storageReady, setStorageReady] = useState(false);
+  useEffect(() => {
+    void runStorageMigrations().finally(() => setStorageReady(true));
+  }, []);
+
   useEffect(() => {
     void invalidateOldCache();
   }, []);
+
+  if (!storageReady) return null;
 
   return (
     <QuickExThemeProvider>
