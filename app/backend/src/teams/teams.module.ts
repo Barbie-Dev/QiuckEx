@@ -1,12 +1,12 @@
-import { Module } from "@nestjs/common";
-import { TeamsController } from "./teams.controller";
-import { TeamsService } from "./teams.service";
-import { SupabaseModule } from "../supabase/supabase.module";
+import { Module } from '@nestjs/common';
+import { SupabaseModule } from '../supabase/supabase.module';
+import { TeamsController } from './teams.controller';
+import { TeamsRepository } from './teams.repository';
+import { TeamsService } from './teams.service';
 
 @Module({
   imports: [SupabaseModule],
   controllers: [TeamsController],
-  providers: [TeamsService],
-  exports: [TeamsService],
+  providers: [TeamsRepository, TeamsService],
 })
 export class TeamsModule {}

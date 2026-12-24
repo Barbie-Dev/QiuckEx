@@ -11,6 +11,7 @@ import { useEnvironment } from '../contexts/EnvironmentContext';
 import { useSession } from '../contexts/SessionContext';
 import { Alert } from 'react-native';
 import { isDebugSurfaceAllowed, pendingQueueCount } from '../services/network-switch-guard';
+import { useSessionOptional } from '../contexts/SessionContext';
 import { useTheme } from '../src/theme/ThemeContext';
 
 /**
@@ -51,9 +52,11 @@ export function EnvironmentSwitcher() {
       ],
     );
   };
+  const session = useSessionOptional();
+  const fetchSession = session?.fetchSession;
 
   useEffect(() => {
-    if (currentId !== 'production') {
+    if (currentId !== 'production' && fetchSession) {
       void fetchSession();
     }
   }, [currentId, fetchSession]);
@@ -337,6 +340,9 @@ const styles = StyleSheet.create({
   metadataValue: {
     fontSize: 13,
     fontWeight: '700',
+  },
+  metadataText: {
+    fontSize: 13,
   },
   compatibilityBadge: {
     borderRadius: 8,

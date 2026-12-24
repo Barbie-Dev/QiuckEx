@@ -52,7 +52,8 @@ must produce no partial lifecycle sequence.
 | `SUPABASE_URL`     | **Yes**  | -             | Supabase project URL (e.g., `https://xxx.supabase.co`)|
 | `SUPABASE_ANON_KEY`| **Yes**  | -             | Supabase anonymous (public) API key                   |
 | `MAX_USERNAMES_PER_WALLET` | No | (no limit) | Max usernames per wallet; omit for no limit           |
-| `RECONCILIATION_BATCH_SIZE` | No | `1000` | Max ledgers processed per reconciliation job; clamped to safe bounds |
+| `HORIZON_REQUEST_TIMEOUT_MS` | No | `10000` | Timeout (ms) for outbound Horizon requests issued by the SDK-backed HorizonService; min 1000 |
+| `SCAM_ALERTS_FETCH_TIMEOUT_MS` | No | `3000` | Timeout (ms) for each external scam-alerts blocklist fetch; min 100 |
 
 - **Reproducible.** Budget tests use fixed worst-case fixtures and a
   deterministic measurement harness, so results are stable across runs and

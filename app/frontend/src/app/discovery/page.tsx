@@ -1,83 +1,31 @@
 "use client";
 
-import { useState, useEffect, useCallback } from "react";
 import Link from "next/link";
-import { User } from "@/lib/mockData";
-import {
-  DiscoveryCategory,
-  fetchDiscoveryProfiles,
-  PaginatedDiscoveryResult,
-} from "@/hooks/discoveryApi";
+import { PublicProfile, useDiscoveryProfiles } from "@/hooks/useDiscoveryProfiles";
+
+const formatPublicKey = (publicKey: string) =>
+  publicKey ? `${publicKey.slice(0, 5)}...${publicKey.slice(-4)}` : "Key unavailable";
 
 export default function DiscoveryPage() {
-  const [isLoading, setIsLoading] = useState(true);
-  const [category, setCategory] = useState<DiscoveryCategory>("all");
-  const [searchQuery, setSearchQuery] = useState("");
-  const [page, setPage] = useState(1);
-  const [pageSize] = useState(8);
-  const [result, setResult] = useState<PaginatedDiscoveryResult>({
-    items: [],
-    total: 0,
-    page: 1,
-    pageSize: 8,
-    totalPages: 1,
-    isDegraded: false,
-  });
-  const [error, setError] = useState<string | null>(null);
+  const { isLoading, trending, recent, error } = useDiscoveryProfiles();
 
-  const loadProfiles = useCallback(async () => {
-    setIsLoading(true);
-    setError(null);
-    try {
-      const data = await fetchDiscoveryProfiles({
-        category,
-        query: searchQuery,
-        page,
-        pageSize,
-      });
-      setResult(data);
-    } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load discovery profiles.");
-    } finally {
-      setIsLoading(false);
-    }
-  }, [category, searchQuery, page, pageSize]);
-
-  useEffect(() => {
-    void loadProfiles();
-  }, [loadProfiles]);
-
-  const handleSearchChange = (val: string) => {
-    setSearchQuery(val);
-    setPage(1);
-  };
-
-  const handleCategoryChange = (cat: DiscoveryCategory) => {
-    setCategory(cat);
-    setPage(1);
-  };
-
-  const UserCard = ({ user }: { user: User }) => (
-    <Link href={`/${user.username}`} className="block group">
+  const UserCard = ({ user }: { user: PublicProfile }) => (
+    <Link href={`/profile/${user.username}`} className="block group">
       <div className="p-6 rounded-3xl bg-card border border-border hover:border-indigo-500/30 hover:bg-card/80 transition-all h-full flex flex-col shadow-lg shadow-black/20 group-hover:shadow-indigo-500/10">
         <div className="flex items-start justify-between mb-5">
-          <div
-            className={`w-14 h-14 rounded-2xl flex items-center justify-center font-bold text-2xl shadow-inner text-white ${user.avatarColor}`}
-          >
-            {user.name.charAt(0).toUpperCase()}
+          <div className="w-14 h-14 rounded-2xl bg-indigo-500/15 flex items-center justify-center font-bold text-2xl shadow-inner text-indigo-300">
+            {user.username.charAt(0).toUpperCase()}
           </div>
           <div className="flex flex-col items-end">
             <span className="text-xs font-semibold text-subtle bg-background/50 px-3 py-1.5 rounded-full border border-border">
-              {Number(user.followers).toLocaleString()} followers
+              {user.transactionCount ?? 0} payments
             </span>
           </div>
         </div>
-        <h3 className="text-lg font-bold text-foreground group-hover:text-indigo-400 transition-colors">
-          {user.name}
-        </h3>
+        <h3 className="text-lg font-bold text-foreground group-hover:text-indigo-400 transition-colors">@{user.username}</h3>
         <p className="text-sm text-brand/80 mb-4 tracking-tight">@{user.username}</p>
-        <p className="text-sm text-subtle flex-1 leading-relaxed">{user.bio}</p>
-
+        <p className="text-sm text-subtle flex-1 leading-relaxed">{formatPublicKey(user.publicKey)}</p>
+        
         <div className="mt-6 pt-4 border-t border-border flex items-center justify-between text-xs text-subtle font-medium group-hover:text-indigo-400 transition-colors">
           <span>View Profile</span>
           <span aria-hidden="true">→</span>
@@ -144,56 +92,20 @@ export default function DiscoveryPage() {
         )}
       </header>
 
-      {/* Filter and Search Controls */}
-      <section className="space-y-6" aria-label="Search and filter creators">
-        <div className="flex flex-col md:flex-row gap-4 items-stretch md:items-center justify-between bg-card p-4 rounded-3xl border border-border">
-          {/* Category Tabs */}
-          <div className="flex gap-2 flex-wrap" role="tablist" aria-label="Creator categories">
-            {(
-              [
-                { id: "all", label: "All Creators" },
-                { id: "trending", label: "🔥 Trending" },
-                { id: "recent", label: "✨ Recently Active" },
-                { id: "featured", label: "⭐ Featured" },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                role="tab"
-                aria-selected={category === tab.id}
-                onClick={() => handleCategoryChange(tab.id)}
-                className={`px-4 py-2 rounded-xl text-sm font-bold transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300 ${
-                  category === tab.id
-                    ? "bg-indigo-600 text-white shadow-md shadow-indigo-500/20"
-                    : "bg-surface hover:bg-surface-strong text-subtle hover:text-foreground"
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
-          </div>
-
-          {/* Search Input */}
-          <div className="relative min-w-[280px]">
-            <input
-              type="search"
-              value={searchQuery}
-              onChange={(e) => handleSearchChange(e.target.value)}
-              placeholder="Search by name or username..."
-              aria-label="Search creators by name or username"
-              className="w-full bg-surface border border-border rounded-xl px-4 py-2.5 text-sm outline-none focus:border-indigo-500 focus:ring-1 focus:ring-indigo-500 transition text-foreground placeholder:text-subtle"
-            />
-            {searchQuery && (
-              <button
-                type="button"
-                onClick={() => handleSearchChange("")}
-                aria-label="Clear search query"
-                className="absolute right-3 top-2.5 text-subtle hover:text-foreground text-sm font-bold"
-              >
-                ✕
-              </button>
-            )}
-          </div>
+      <section className="space-y-8">
+        <div className="flex items-center justify-between">
+          <h2 className="text-2xl font-bold flex items-center gap-3">
+            <span className="text-orange-500 text-3xl drop-shadow-[0_0_15px_rgba(249,115,22,0.5)]">🔥</span> Trending Profiles
+          </h2>
+        </div>
+        
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
+          {isLoading
+            ? [...Array(4)].map((_, i) => <SkeletonCard key={`trending-skeleton-${i}`} />)
+            : error ? <p className="col-span-full text-center text-sm text-warning">{error}</p>
+            : trending.length === 0 ? <p className="col-span-full text-center text-sm text-subtle">No trending profiles are available yet.</p>
+            : trending.map(user => <UserCard key={`trending-${user.id}`} user={user} />)
+          }
         </div>
       </section>
 
@@ -217,8 +129,11 @@ export default function DiscoveryPage() {
       <section aria-label="Creators list">
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-4 gap-6">
           {isLoading
-            ? [...Array(pageSize)].map((_, i) => <SkeletonCard key={`skeleton-${i}`} />)
-            : result.items.map((user) => <UserCard key={`user-${user.id}`} user={user} />)}
+            ? [...Array(4)].map((_, i) => <SkeletonCard key={`recent-skeleton-${i}`} />)
+            : error ? <p className="col-span-full text-center text-sm text-warning">{error}</p>
+            : recent.length === 0 ? <p className="col-span-full text-center text-sm text-subtle">No recently active profiles are available yet.</p>
+            : recent.map(user => <UserCard key={`recent-${user.id}`} user={user} />)
+          }
         </div>
 
         {/* Empty state */}
@@ -245,46 +160,9 @@ export default function DiscoveryPage() {
         )}
       </section>
 
-      {/* Pagination Boundary Controls */}
-      {!isLoading && result.totalPages > 1 && (
-        <nav
-          className="flex items-center justify-between border-t border-border pt-6"
-          aria-label="Discovery pagination"
-        >
-          <div className="text-sm text-subtle">
-            Showing <span className="font-semibold text-foreground">{result.items.length}</span> of{" "}
-            <span className="font-semibold text-foreground">{result.total}</span> creators
-          </div>
-
-          <div className="flex items-center gap-2">
-            <button
-              onClick={() => setPage((prev) => Math.max(1, prev - 1))}
-              disabled={page <= 1}
-              aria-label="Previous page"
-              className="px-4 py-2 rounded-xl border border-border bg-card text-sm font-semibold hover:bg-surface disabled:opacity-40 disabled:cursor-not-allowed transition"
-            >
-              Previous
-            </button>
-
-            <span className="px-3 py-1 text-sm font-bold text-subtle">
-              Page {result.page} of {result.totalPages}
-            </span>
-
-            <button
-              onClick={() => setPage((prev) => Math.min(result.totalPages, prev + 1))}
-              disabled={page >= result.totalPages}
-              aria-label="Next page"
-              className="px-4 py-2 rounded-xl border border-border bg-card text-sm font-semibold hover:bg-surface disabled:opacity-40 disabled:cursor-not-allowed transition"
-            >
-              Next
-            </button>
-          </div>
-        </nav>
-      )}
-
-      {/* Join Community CTA */}
-      {!isLoading && (
-        <section className="mt-20 p-12 rounded-3xl bg-gradient-to-br from-indigo-900/40 to-cyan-900/20 border border-border-strong text-center space-y-6 relative overflow-hidden shadow-2xl shadow-indigo-500/5 group hover:border-border-strong transition-all">
+      {/* Empty State / Join Community CTA */}
+      {!isLoading && !error && trending.length === 0 && recent.length === 0 && (
+        <section className="mt-32 p-12 rounded-3xl bg-gradient-to-br from-indigo-900/40 to-cyan-900/20 border border-border-strong text-center space-y-6 relative overflow-hidden shadow-2xl shadow-indigo-500/5 group hover:border-border-strong transition-all">
           <div className="absolute inset-0 bg-[url('https://grainy-gradients.vercel.app/noise.svg')] opacity-20 mix-blend-overlay pointer-events-none"></div>
           <div className="absolute top-0 right-0 w-64 h-64 bg-cyan-500/20 rounded-full blur-3xl -translate-y-1/2 translate-x-1/2"></div>
           <div className="absolute bottom-0 left-0 w-64 h-64 bg-indigo-500/20 rounded-full blur-3xl translate-y-1/2 -translate-x-1/2"></div>

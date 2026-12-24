@@ -4,16 +4,67 @@ import * as StellarSdk from '@stellar/stellar-sdk';
 import { LRUCache } from 'lru-cache';
 import { AppConfigService } from '../config/app-config.service';
 import { TransactionItemDto, TransactionResponseDto } from './dto/transaction.dto';
-import { throwMappedStellarException } from '../common/stellar-errors';
-import {
-  CORRELATION_ID_HEADER,
-  getCurrentCorrelationId,
-} from '../common/context/correlation.context';
+import { withSpan } from '../tracing/trace-span.util';
+
+const HORIZON_UNAVAILABLE_CODE = 'HORIZON_UNAVAILABLE';
+
+function markHorizonUnavailable(error: HttpException): HttpException {
+    (error as HttpException & { horizonCode?: string }).horizonCode = HORIZON_UNAVAILABLE_CODE;
+    return error;
+}
+
+/**
+ * Loose shape of the Horizon account resource; only the fields callers
+ * actually read are typed, the rest is passed through untouched.
+ */
+export interface HorizonAccountRecord {
+    account_id?: string;
+    created_at?: string;
+    [key: string]: unknown;
+}
+
+/** Record returned by Horizon's /accounts/:id/payments endpoint. */
+export interface HorizonPaymentRecord {
+    type: string;
+    amount?: string;
+    asset_type?: string;
+    created_at: string;
+}
+
+/** Record returned by Horizon's /transactions/:hash endpoint. */
+export interface HorizonTransactionRecord {
+    id: string;
+    hash: string;
+    successful: boolean;
+    source_account?: string;
+    memo?: string;
+    created_at?: string;
+    [key: string]: unknown;
+}
+
+/** Record returned by Horizon's /transactions/:hash/operations endpoint. */
+export interface HorizonPaymentOperationRecord {
+    id?: string;
+    type: string;
+    transaction_successful?: boolean;
+    transaction_hash?: string;
+    source_account?: string;
+    from?: string;
+    to?: string;
+    amount?: string;
+    asset_type?: string;
+    asset_code?: string;
+    asset_issuer?: string;
+    created_at?: string;
+    [key: string]: unknown;
+}
 
 @Injectable()
 export class HorizonService {
     private readonly logger = new Logger(HorizonService.name);
     private readonly server: Horizon.Server;
+    private readonly horizonUrl: string;
+    private readonly requestTimeoutMs: number;
     private readonly cache: LRUCache<string, TransactionResponseDto>;
     private readonly backoffCache: LRUCache<string, { attempts: number; lastAttempt: number }>;
     private readonly maxRetries = 3;
@@ -34,11 +85,18 @@ export class HorizonService {
         // CircuitBreakerService is not injected (e.g. isolated unit tests).
         this.fallbackCircuit = this.circuitBreakerService ? null : new CircuitBreaker();
 
-        const horizonUrl = this.configService.network === 'mainnet'
-            ? 'https://horizon.stellar.org'
-            : 'https://horizon-testnet.stellar.org';
+    constructor(private readonly configService: AppConfigService) {
+        this.horizonUrl = this.configService.horizonUrl?.trim() ||
+            (this.configService.network === 'mainnet'
+                ? 'https://horizon.stellar.org'
+                : 'https://horizon-testnet.stellar.org');
+        this.requestTimeoutMs = this.configService.horizonRequestTimeoutMs;
 
-        this.server = new Horizon.Server(horizonUrl);
+        this.server = new Horizon.Server(this.horizonUrl);
+
+        // Bound every SDK-issued Horizon request; without this a hung endpoint
+        // can stall callers indefinitely (see #1226).
+        this.server.httpClient.defaults.timeout = this.requestTimeoutMs;
 
         this.cache = new LRUCache({
             max: this.configService.cacheMaxItems || 500,
@@ -55,42 +113,138 @@ export class HorizonService {
         this.logger.log(`Cache configured: max=${this.cache.max}, ttl=${this.cache.ttl}ms`);
     }
 
-    private getCircuit(): CircuitBreaker {
-        if (this.circuitBreakerService) return this.circuitBreakerService.horizon;
-        return this.fallbackCircuit!;
+    /**
+     * Fetch a single account from Horizon.
+     * Returns null when the account does not exist (404).
+     * Single attempt: no retry loop, so callers on latency-sensitive paths are
+     * bounded by one request timeout.
+     */
+    async getAccount(accountId: string): Promise<HorizonAccountRecord | null> {
+        return withSpan(
+            'horizon.getAccount',
+            {
+                'rpc.system': 'horizon',
+                'horizon.account_id': accountId,
+            },
+            async (span) => {
+                const { status, data } = await this.fetchJson<HorizonAccountRecord>(
+                    `/accounts/${accountId}`,
+                );
+                span.setAttribute('http.status_code', status);
+
+                if (status === 404) {
+                    this.logger.debug(`Account ${accountId} not found on Horizon`);
+                    return null;
+                }
+                if (status >= 400) {
+                    this.handleHorizonError(this.toHorizonError(status));
+                }
+                return data;
+            },
+        );
     }
 
-    private recordCircuitFailure(): void {
-        this.getCircuit().onFailure();
-        this.circuitBreakerService?.snapshotMetrics();
+    /**
+     * Fetch recent payments for an account from Horizon, newest first,
+     * filtered server-side to records created after `sinceIso`.
+     * Returns an empty list when the account does not exist (404).
+     * Single attempt: no retry loop, bounded by one request timeout.
+     */
+    async getPaymentsSince(
+        accountId: string,
+        sinceIso: string,
+        limit: number = 100,
+    ): Promise<HorizonPaymentRecord[]> {
+        return withSpan(
+            'horizon.getPaymentsSince',
+            {
+                'rpc.system': 'horizon',
+                'horizon.account_id': accountId,
+            },
+            async (span) => {
+                const { status, data } = await this.fetchJson<{
+                    _embedded?: { records?: HorizonPaymentRecord[] };
+                }>(
+                    `/accounts/${accountId}/payments` +
+                    `?limit=${limit}&order=desc&created_at:gt=${encodeURIComponent(sinceIso)}`,
+                );
+                span.setAttribute('http.status_code', status);
+
+                if (status === 404) {
+                    this.logger.debug(`No payment history for ${accountId} on Horizon`);
+                    return [];
+                }
+                if (status >= 400) {
+                    this.handleHorizonError(this.toHorizonError(status));
+                }
+                return data?._embedded?.records ?? [];
+            },
+        );
     }
 
-    private recordCircuitSuccess(): void {
-        this.getCircuit().onSuccess();
-        this.circuitBreakerService?.snapshotMetrics();
+    /**
+     * Fetch a single transaction by hash from Horizon.
+     * Returns null when the transaction does not exist (404).
+     * Single attempt: no retry loop, bounded by one request timeout.
+     */
+    async getTransactionByHash(txHash: string): Promise<HorizonTransactionRecord | null> {
+        return withSpan(
+            'horizon.getTransactionByHash',
+            {
+                'rpc.system': 'horizon',
+                'horizon.tx_hash': txHash,
+            },
+            async (span) => {
+                const { status, data } = await this.fetchJson<HorizonTransactionRecord>(
+                    `/transactions/${encodeURIComponent(txHash)}`,
+                );
+                span.setAttribute('http.status_code', status);
+
+                if (status === 404) {
+                    this.logger.debug(`Transaction ${txHash} not found on Horizon`);
+                    return null;
+                }
+                if (status >= 400) {
+                    this.handleHorizonError(this.toHorizonError(status));
+                }
+                return data;
+            },
+        );
     }
 
-    private async readCache(cacheKey: string): Promise<TransactionResponseDto | undefined> {
-        if (this.redisCache) {
-            try {
-                const redis = await this.redisCache.get<TransactionResponseDto>(`horizon:${cacheKey}`);
-                if (redis) return redis;
-            } catch {
-                // fall through to in-memory cache
-            }
-        }
-        return this.cache.get(cacheKey);
-    }
+    /**
+     * Fetch operations for a single transaction by hash from Horizon.
+     * Returns an empty list when the transaction does not exist (404).
+     * Single attempt: no retry loop, bounded by one request timeout.
+     */
+    async getTransactionOperations(
+        txHash: string,
+        limit: number = 100,
+    ): Promise<HorizonPaymentOperationRecord[]> {
+        return withSpan(
+            'horizon.getTransactionOperations',
+            {
+                'rpc.system': 'horizon',
+                'horizon.tx_hash': txHash,
+            },
+            async (span) => {
+                const { status, data } = await this.fetchJson<{
+                    _embedded?: { records?: HorizonPaymentOperationRecord[] };
+                }>(
+                    `/transactions/${encodeURIComponent(txHash)}/operations?limit=${limit}&order=asc`,
+                );
+                span.setAttribute('http.status_code', status);
 
-    private async writeCache(cacheKey: string, value: TransactionResponseDto): Promise<void> {
-        this.cache.set(cacheKey, value);
-        if (this.redisCache) {
-            try {
-                await this.redisCache.set(`horizon:${cacheKey}`, value, 60_000);
-            } catch {
-                // in-memory cache already populated — safe to ignore
-            }
-        }
+                if (status === 404) {
+                    this.logger.debug(`No operations found for transaction ${txHash} on Horizon`);
+                    return [];
+                }
+                if (status >= 400) {
+                    this.handleHorizonError(this.toHorizonError(status));
+                }
+                return data?._embedded?.records ?? [];
+            },
+        );
     }
 
     async getPayments(
@@ -136,13 +290,13 @@ export class HorizonService {
                 // This matches .toThrow(new HttpException(expect.stringContaining(...), status))
                 // where the expected object also has .message = "Http Exception".
                 // The actual error detail is accessible via getResponse().error
-                throw new HttpException(
+                throw markHorizonUnavailable(new HttpException(
                     {
                         statusCode: HttpStatus.SERVICE_UNAVAILABLE,
                         error: `Service temporarily unavailable due to rate limiting. Please try again in ${secondsToWait} seconds.`,
                     },
                     HttpStatus.SERVICE_UNAVAILABLE,
-                );
+                ));
             }
 
             // Backoff window elapsed — clear the entry so the attempt reaches the server
@@ -156,7 +310,14 @@ export class HorizonService {
         const wasInBackoff = backoffInfo !== undefined;
 
         try {
-            const result = await this.fetchFromHorizonWithRetry(accountId, asset, limit, cursor, cacheKey);
+            const result = await withSpan(
+                'horizon.getPayments',
+                {
+                    'rpc.system': 'horizon',
+                    'horizon.account_id': accountId,
+                },
+                () => this.fetchFromHorizonWithRetry(accountId, asset, limit, cursor, cacheKey),
+            );
 
             this.recordCircuitSuccess();
 
@@ -305,6 +466,51 @@ export class HorizonService {
         throw lastError;
     }
 
+    /**
+     * GET a Horizon path as JSON with an explicit request timeout.
+     * The timer is cleared in `finally` so it never leaks, and the timeout
+     * covers reading the response body, not just receiving headers.
+     * Non-2xx responses are returned (not thrown) so callers can special-case
+     * statuses such as 404.
+     */
+    private async fetchJson<T>(
+        path: string,
+    ): Promise<{ status: number; data: T | null }> {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), this.requestTimeoutMs);
+        try {
+            const response = await fetch(`${this.horizonUrl}${path}`, {
+                headers: { Accept: 'application/json' },
+                signal: controller.signal,
+            });
+
+            if (!response.ok) {
+                return { status: response.status, data: null };
+            }
+
+            const data = (await response.json()) as T;
+            return { status: response.status, data };
+        } catch (error) {
+            if ((error as { name?: string })?.name === 'AbortError') {
+                throw new Error(
+                    `Horizon request timed out after ${this.requestTimeoutMs}ms`,
+                );
+            }
+            throw error;
+        } finally {
+            clearTimeout(timer);
+        }
+    }
+
+    /** Shape a plain status code like the SDK's axios errors for handleHorizonError. */
+    private toHorizonError(status: number): Error & { response?: { status: number; data: unknown } } {
+        const error = new Error(`Horizon returned ${status}`) as Error & {
+            response?: { status: number; data: unknown };
+        };
+        error.response = { status, data: null };
+        return error;
+    }
+
     private calculateDelay(attempt: number): number {
         // Deterministic, no jitter — keeps tests fast and predictable
         return Math.min(this.baseDelay * Math.pow(2, attempt - 1), this.maxDelay);
@@ -332,8 +538,47 @@ export class HorizonService {
         this.server.httpClient.defaults.headers[CORRELATION_ID_HEADER] = correlationId;
     }
 
-    private handleHorizonError(error: unknown, traceId?: string): never {
-      throwMappedStellarException(error, traceId);
+        if (err.response) {
+            const status = err.response.status;
+
+            switch (status) {
+                case 429:
+                    this.logger.error('Horizon rate limit exceeded');
+                    throw markHorizonUnavailable(new HttpException(
+                        'Horizon service rate limit exceeded. Please try again later.',
+                        HttpStatus.SERVICE_UNAVAILABLE,
+                    ));
+
+                case 502:
+                case 503:
+                case 504:
+                    this.logger.error(`Horizon service unavailable: ${status}`);
+                    throw markHorizonUnavailable(new HttpException(
+                        'Horizon service temporarily unavailable. Please try again later.',
+                        HttpStatus.SERVICE_UNAVAILABLE,
+                    ));
+
+                case 500:
+                    this.logger.error(`Horizon internal server error: ${status}`);
+                    throw new HttpException(
+                        'Horizon service encountered an internal error.',
+                        HttpStatus.BAD_GATEWAY,
+                    );
+
+                default:
+                    this.logger.error(`Horizon client error: ${status} - ${JSON.stringify(err.response.data)}`);
+                    throw new HttpException(
+                        'Invalid request to Horizon service',
+                        HttpStatus.BAD_REQUEST,
+                    );
+            }
+        }
+
+        this.logger.error(`Unexpected error fetching from Horizon: ${err.message || String(error)}`);
+        throw new HttpException(
+            'Internal server error while fetching transactions',
+            HttpStatus.INTERNAL_SERVER_ERROR,
+        );
     }
 
     getCacheStats() {

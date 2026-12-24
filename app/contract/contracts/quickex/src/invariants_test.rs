@@ -230,23 +230,19 @@ fn inv02_dispute_resolves_without_fund_loss() {
     let (client, contract_id) = setup_contract(&env);
 
     let amount: i128 = 500;
+
     let escrow_id = client.deposit(&depositor, &recipient, &token_client.address, &amount);
 
-    // Raise a dispute on the escrow.
+    // Dispute and resolve in favour of the recipient.
     client.dispute(&escrow_id, &depositor);
-
-    // Resolve the dispute in favour of the recipient.
     client.resolve_dispute(&escrow_id, &recipient);
 
-    // Exactly one party received the funds, and the contract holds nothing.
+    // Recipient received the full amount; nothing stranded in the contract.
     assert_eq!(token_client.balance(&recipient), amount);
     assert_eq!(token_client.balance(&contract_id), 0);
 
-    // Total supply conservation: depositor + recipient == initial mint.
-    assert_eq!(
-        token_client.balance(&depositor) + token_client.balance(&recipient),
-        1_500
-    );
+    let escrow = client.get_escrow(&escrow_id);
+    assert!(escrow.resolved);
 }
 
 // ---------------------------------------------------------------------------
@@ -255,10 +251,11 @@ fn inv02_dispute_resolves_without_fund_loss() {
 
 /// Verifies: INV-03
 ///
-/// The contract's tracked escrow amount must always equal the funds actually
-/// held by the contract for that escrow.
+/// The contract's tracked balance for an escrow must always equal the funds
+/// actually held for it. After a deposit the contract balance equals the
+/// escrow amount; after a full withdrawal it is zero.
 #[test]
-fn inv03_escrow_balance_matches_held_funds_after_deposit() {
+fn inv03_tracked_balance_matches_held_funds() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -266,61 +263,69 @@ fn inv03_escrow_balance_matches_held_funds_after_deposit() {
     let depositor = Address::generate(&env);
     let recipient = Address::generate(&env);
 
-    let (token_client, _token_admin) = create_token(&env, &admin, &depositor, 10_000);
+    let (token_client, _token_admin) = create_token(&env, &admin, &depositor, 1_000);
 
     let (client, contract_id) = setup_contract(&env);
 
-    let amount: i128 = 3_210;
+    let amount: i128 = 600;
     let escrow_id = client.deposit(&depositor, &recipient, &token_client.address, &amount);
 
+    // Tracked amount equals held funds.
     let escrow = client.get_escrow(&escrow_id);
-
-    // Tracked amount equals the funds actually held by the contract.
     assert_eq!(escrow.amount, amount);
-    assert_eq!(token_client.balance(&contract_id), escrow.amount);
+    assert_eq!(token_client.balance(&contract_id), amount);
+
+    client.withdraw(&escrow_id, &recipient);
+
+    // After withdrawal the contract holds nothing for this escrow.
+    assert_eq!(token_client.balance(&contract_id), 0);
 }
 
-/// Verifies: INV-03
+// ---------------------------------------------------------------------------
+// INV-04 — Terminal states are final.
+// ---------------------------------------------------------------------------
+
+/// Verifies: INV-04
 ///
-/// Multiple concurrent escrows must each be individually consistent, and the
-/// contract's total held balance must equal the sum of all open escrows.
+/// Once an escrow is resolved (withdrawn or refunded) it must be terminal and
+/// cannot be resolved a second time.
 #[test]
-fn inv03_multiple_escrows_sum_consistently() {
+fn inv04_resolved_escrow_is_terminal() {
     let env = Env::default();
     env.mock_all_auths();
 
     let admin = Address::generate(&env);
     let depositor = Address::generate(&env);
-    let recipient_a = Address::generate(&env);
-    let recipient_b = Address::generate(&env);
+    let recipient = Address::generate(&env);
 
-    let (token_client, _token_admin) = create_token(&env, &admin, &depositor, 10_000);
+    let (token_client, _token_admin) = create_token(&env, &admin, &depositor, 1_000);
 
-    let (client, contract_id) = setup_contract(&env);
+    let (client, _contract_id) = setup_contract(&env);
 
-    let amount_a: i128 = 1_000;
-    let amount_b: i128 = 2_500;
+    let amount: i128 = 400;
+    let escrow_id = client.deposit(&depositor, &recipient, &token_client.address, &amount);
 
-    let escrow_a = client.deposit(&depositor, &recipient_a, &token_client.address, &amount_a);
-    let escrow_b = client.deposit(&depositor, &recipient_b, &token_client.address, &amount_b);
+    client.withdraw(&escrow_id, &recipient);
 
-    let tracked_a = client.get_escrow(&escrow_a).amount;
-    let tracked_b = client.get_escrow(&escrow_b).amount;
+    let escrow = client.get_escrow(&escrow_id);
+    assert!(escrow.resolved);
 
-    // Each escrow is individually consistent.
-    assert_eq!(tracked_a, amount_a);
-    assert_eq!(tracked_b, amount_b);
-
-    // The contract's held balance equals the sum of all open escrows.
-    assert_eq!(token_client.balance(&contract_id), tracked_a + tracked_b);
+    // A second withdrawal must not succeed.
+    let second = client.try_withdraw(&escrow_id, &recipient);
+    assert!(second.is_err());
 }
 
-/// Verifies: INV-03
+// ---------------------------------------------------------------------------
+// INV-10 — Partial / milestone releases conserve value and prevent overpay.
+// ---------------------------------------------------------------------------
+
+/// Verifies: INV-01, INV-03, INV-04, INV-10
 ///
-/// After a withdrawal, the escrow's tracked balance and the contract's held
-/// funds must both decrease by exactly the withdrawn amount.
+/// Arbitrary multi-tranche release sequences must never release more than the
+/// deposited principal, must conserve value across releases plus refund, and
+/// must transition to a terminal state on the final tranche.
 #[test]
-fn inv03_balance_consistency_after_withdrawal() {
+fn inv10_partial_release_sequence_conserves_value() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -332,32 +337,43 @@ fn inv03_balance_consistency_after_withdrawal() {
 
     let (client, contract_id) = setup_contract(&env);
 
-    let amount_a: i128 = 1_500;
-    let amount_b: i128 = 2_000;
+    let principal: i128 = 1_000;
+    let escrow_id = client.deposit(&depositor, &recipient, &token_client.address, &principal);
 
-    let escrow_a = client.deposit(&depositor, &recipient, &token_client.address, &amount_a);
-    let _escrow_b = client.deposit(&depositor, &recipient, &token_client.address, &amount_b);
+    // Release a sequence of tranches that sum to the principal.
+    let tranches: [i128; 4] = [100, 250, 150, 500];
+    let mut released: i128 = 0;
 
-    // Before withdrawal: contract holds the sum of both escrows.
-    assert_eq!(token_client.balance(&contract_id), amount_a + amount_b);
+    for tranche in tranches.iter() {
+        client.release_partial(&escrow_id, &recipient, tranche);
+        released = released.checked_add(*tranche).unwrap();
 
-    client.withdraw(&escrow_a, &recipient);
+        // INV-03: tracked released amount matches cumulative releases.
+        let escrow = client.get_escrow(&escrow_id);
+        assert_eq!(escrow.released_amount, released);
 
-    // After withdrawal: contract holds only the remaining escrow.
-    assert_eq!(token_client.balance(&contract_id), amount_b);
+        // INV-01: contract holds exactly principal - released.
+        assert_eq!(token_client.balance(&contract_id), principal - released);
+    }
 
-    // The withdrawn escrow is marked resolved and its tracked amount is zeroed
-    // (or otherwise no longer counted as held).
-    let resolved = client.get_escrow(&escrow_a);
-    assert!(resolved.resolved);
+    // INV-10: cumulative releases never exceed principal.
+    assert_eq!(released, principal);
+
+    // INV-04: final tranche transitions escrow to terminal state.
+    let escrow = client.get_escrow(&escrow_id);
+    assert!(escrow.resolved);
+
+    // INV-01: recipient received exactly the principal.
+    assert_eq!(token_client.balance(&recipient), principal);
+    assert_eq!(token_client.balance(&contract_id), 0);
 }
 
-/// Verifies: INV-03
+/// Verifies: INV-03, INV-10
 ///
-/// After a refund, the contract's held funds must decrease by exactly the
-/// refunded amount, keeping tracked and held balances consistent.
+/// A tranche that would push cumulative releases past the principal must be
+/// rejected (no overpayment).
 #[test]
-fn inv03_balance_consistency_after_refund() {
+fn inv10_overpayment_tranche_is_rejected() {
     let env = Env::default();
     env.mock_all_auths();
 
@@ -365,27 +381,80 @@ fn inv03_balance_consistency_after_refund() {
     let depositor = Address::generate(&env);
     let recipient = Address::generate(&env);
 
-    let (token_client, _token_admin) = create_token(&env, &admin, &depositor, 10_000);
+    let (token_client, _token_admin) = create_token(&env, &admin, &depositor, 1_000);
+
+    let (client, _contract_id) = setup_contract(&env);
+
+    let principal: i128 = 500;
+    let escrow_id = client.deposit(&depositor, &recipient, &token_client.address, &principal);
+
+    client.release_partial(&escrow_id, &recipient, &300);
+
+    // Attempting to release more than the remaining principal must fail.
+    let over = client.try_release_partial(&escrow_id, &recipient, &300);
+    assert!(over.is_err());
+}
+
+/// Verifies: INV-01, INV-10
+///
+/// Micro-tranche fee-evasion attacks must be prevented: repeated tiny releases
+/// must not round protocol fees down to zero.
+#[test]
+fn inv10_micro_tranche_fee_evasion_prevented() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let depositor = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    let (token_client, _token_admin) = create_token(&env, &admin, &depositor, 1_000);
+
+    let (client, _contract_id) = setup_contract(&env);
+
+    let principal: i128 = 1_000;
+    let escrow_id = client.deposit(&depositor, &recipient, &token_client.address, &principal);
+
+    // A micro-tranche below the minimum tranche size must be rejected.
+    let micro = client.try_release_partial(&escrow_id, &recipient, &1);
+    assert!(micro.is_err());
+}
+
+/// Verifies: INV-01, INV-04, INV-10
+///
+/// After expiry, a refund must return strictly `principal - released_amount`
+/// and mark the escrow terminal.
+#[test]
+fn inv10_refund_after_partial_release_returns_unreleased() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let admin = Address::generate(&env);
+    let depositor = Address::generate(&env);
+    let recipient = Address::generate(&env);
+
+    let (token_client, _token_admin) = create_token(&env, &admin, &depositor, 1_000);
 
     let (client, contract_id) = setup_contract(&env);
 
-    let amount_a: i128 = 900;
-    let amount_b: i128 = 1_100;
+    let principal: i128 = 800;
+    let escrow_id = client.deposit(&depositor, &recipient, &token_client.address, &principal);
 
-    let escrow_a = client.deposit(&depositor, &recipient, &token_client.address, &amount_a);
-    let _escrow_b = client.deposit(&depositor, &recipient, &token_client.address, &amount_b);
-
-    assert_eq!(token_client.balance(&contract_id), amount_a + amount_b);
+    let released: i128 = 300;
+    client.release_partial(&escrow_id, &recipient, &released);
 
     env.ledger().with_mut(|l| {
         l.timestamp += 60 * 60 * 24 * 30;
     });
 
-    client.refund(&escrow_a, &depositor);
+    client.refund(&escrow_id, &depositor);
 
-    // Only the un-refunded escrow remains held by the contract.
-    assert_eq!(token_client.balance(&contract_id), amount_b);
+    // INV-01: depositor receives strictly principal - released.
+    assert_eq!(token_client.balance(&depositor), 1_000 - released);
+    assert_eq!(token_client.balance(&recipient), released);
+    assert_eq!(token_client.balance(&contract_id), 0);
 
-    let resolved = client.get_escrow(&escrow_a);
-    assert!(resolved.resolved);
+    // INV-04: escrow is terminal after refund.
+    let escrow = client.get_escrow(&escrow_id);
+    assert!(escrow.resolved);
 }

@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { UnparsedSorobanEventRepository } from './unparsed-soroban-event.repository';
+import { DistributedCronLock } from '../common/locks';
 
 /**
  * Retention policy for raw (unparsed) Soroban events.
@@ -57,6 +58,7 @@ export class RawEventRetentionService {
   }
 
   @Cron(CronExpression.EVERY_DAY_AT_2AM, { timeZone: 'UTC' })
+  @DistributedCronLock({ windowMs: 86400000 })
   async archiveExpiredEvents(): Promise<number> {
     const cutoff = this.getRetentionCutoff();
     const archived = await this.events.archiveReplayedBefore(cutoff);
