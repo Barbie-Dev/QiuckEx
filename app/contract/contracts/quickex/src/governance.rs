@@ -5,6 +5,7 @@ use crate::types::{GovernanceAction, GovernanceConfig, GovernanceProposal};
 use soroban_sdk::{Address, Env, Vec};
 
 pub const MIN_TIMELOCK_SECS: u64 = 86_400;
+pub const DEFAULT_GRACE_PERIOD_SECS: u64 = 604_800;
 pub const MIN_DISPUTE_TIMEOUT_SECS: u64 = 3_600;
 pub const MAX_DISPUTE_TIMEOUT_SECS: u64 = 30 * 86_400;
 const MIN_SIGNERS: u32 = 2;
@@ -73,6 +74,13 @@ fn current_signers(signers: &Vec<Address>, config: &GovernanceConfig, env: &Env)
     filtered
 }
 
+fn is_expired(env: &Env, proposal: &GovernanceProposal, config: &GovernanceConfig) -> bool {
+    let expiry = proposal
+        .execute_after
+        .saturating_add(config.grace_period_secs);
+    env.ledger().timestamp() > expiry
+}
+
 pub fn initialize(
     env: &Env,
     caller: &Address,
@@ -93,6 +101,7 @@ pub fn initialize(
         signers,
         threshold,
         timelock_secs,
+        grace_period_secs: DEFAULT_GRACE_PERIOD_SECS,
     };
     storage::set_governance_config(env, &config);
     events::publish_governance_config_changed(env, &config);
@@ -184,6 +193,9 @@ pub fn approve(
     if proposal.canceled {
         return Err(QuickexError::ProposalCanceled);
     }
+    if is_expired(env, &proposal, &config) {
+        return Err(QuickexError::ProposalExpired);
+    }
     proposal.approvals = current_signers(&proposal.approvals, &config, env);
     proposal.cancellation_votes = current_signers(&proposal.cancellation_votes, &config, env);
     if proposal.approvals.contains(signer) {
@@ -248,6 +260,9 @@ pub fn execute(env: &Env, proposal_id: u64) -> Result<(), QuickexError> {
     if proposal.canceled {
         return Err(QuickexError::ProposalCanceled);
     }
+    if is_expired(env, &proposal, &config) {
+        return Err(QuickexError::ProposalExpired);
+    }
     if env.ledger().timestamp() < proposal.execute_after {
         return Err(QuickexError::TimelockNotElapsed);
     }
@@ -255,6 +270,26 @@ pub fn execute(env: &Env, proposal_id: u64) -> Result<(), QuickexError> {
     if proposal.approvals.len() < config.threshold {
         return Err(QuickexError::InsufficientApprovals);
     }
+    proposal.executed = true;
+    storage::set_governance_proposal(env, proposal_id, &proposal);
+    events::publish_governance_proposal_executed(env, proposal_id, proposal.action.clone());
+    Ok(())
+}
+
+pub fn prune_expired_proposal(env: &Env, proposal_id: u64) -> Result<(), QuickexError> {
+    let config = storage::get_governance_config(env)
+        .ok_or(QuickexError::InvalidGovernanceConfig)?;
+    let proposal = storage::get_governance_proposal(env, proposal_id)
+        .ok_or(QuickexError::ProposalNotFound)?;
+    if proposal.executed {
+        return Err(QuickexError::ProposalAlreadyExecuted);
+    }
+    if !is_expired(env, &proposal, &config) {
+        return Err(QuickexError::ProposalNotExpired);
+    }
+    storage::remove_governance_proposal(env, proposal_id);
+    Ok(())
+}
 
     match &proposal.action {
         GovernanceAction::SetUpgradeWindow(start, end) => {
