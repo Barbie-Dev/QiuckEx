@@ -109,6 +109,20 @@ export const DEFAULT_HOLD_SCOPE: Record<RetentionHoldId, string[]> = {
  * Effective method under active holds — see `effectiveMethodFor` in
  * ./retention-schedule (pure, unit tested there).
  */
+/** Categories whose rows are financial ledger entries: never eligible, always preserved. */
+export const FINANCIAL_CATEGORY_IDS: readonly string[] = ['financial_records'];
+
+/** Planning estimate of stored bytes per eligible row (no per-table size is available). */
+export const ESTIMATED_ROW_BYTES = 512;
+
+/** Deterministic per-table diff for a sweep, computed in both dry-run and apply modes. */
+export interface RetentionDiffEntry {
+  table: string;
+  eligibleRows: number;
+  preservedFinancialRows: number;
+  estimatedBytes: number;
+}
+
 export interface SweepRunResult {
   runId: string;
   mode: 'dry_run' | 'apply';
@@ -118,6 +132,7 @@ export interface SweepRunResult {
     action: DeletionMethod;
     hold: RetentionHoldId[] | null;
   }>;
+  diffReport: RetentionDiffEntry[];
   failed: Array<{ category: string; error: string }>;
   recordsProcessed: number;
   completed: boolean;
@@ -183,6 +198,21 @@ export class RetentionService {
     });
   }
 
+  /**
+   * Diff entry for one table. Financial and held rows are counted as preserved;
+   * everything else is eligible for the action the policy assigns.
+   */
+  diffEntryFor(categoryId: string, dueRows: number, retained: boolean): RetentionDiffEntry {
+    const preserved = retained || FINANCIAL_CATEGORY_IDS.includes(categoryId);
+    const eligibleRows = preserved ? 0 : dueRows;
+    return {
+      table: categoryId,
+      eligibleRows,
+      preservedFinancialRows: preserved ? dueRows : 0,
+      estimatedBytes: eligibleRows * ESTIMATED_ROW_BYTES,
+    };
+  }
+
   /** SLA dates for a request created at `createdAt` (pure helper: retention-schedule). */
   slaFor(createdAt: Date) {
     return deletionSlaFor(createdAt);
@@ -225,6 +255,7 @@ export class RetentionService {
 
     const runId = `sweep-${new Date(now).toISOString()}-${Math.random().toString(36).slice(2, 8)}`;
     const planned: SweepRunResult['planned'] = [];
+    const diffReport: RetentionDiffEntry[] = [];
     const failed: SweepRunResult['failed'] = [];
     let recordsProcessed = 0;
     let completed = true;
@@ -257,10 +288,12 @@ export class RetentionService {
       }
 
       this.metrics.setRetentionRecordsDue(category.id, due.length);
-      if (due.length === 0) continue;
 
       const holds = this.activeHoldsFor(category.id);
       const effective = effectiveMethodFor(category, holds);
+      diffReport.push(this.diffEntryFor(category.id, due.length, effective.retained));
+      if (due.length === 0) continue;
+
       planned.push({
         category: category.id,
         due: due.length,
@@ -303,6 +336,7 @@ export class RetentionService {
       runId,
       mode,
       planned,
+      diffReport,
       failed,
       recordsProcessed,
       completed,

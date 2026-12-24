@@ -12,6 +12,7 @@ import { ReconciliationReport } from './types/reconciliation.types';
 import { JobQueueService } from '../job-queue/job-queue.service';
 import { JobType } from '../job-queue/types';
 import { ReconciliationPayload } from '../job-queue/types/job-payloads.types';
+import { DistributedCronLock } from '../common/locks';
 
 /**
  * ReconciliationWorkerService

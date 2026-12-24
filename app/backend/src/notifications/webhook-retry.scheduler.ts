@@ -19,6 +19,7 @@ import {
   WEBHOOK_RETRY_DELAYS_MS,
   extractHttpStatus,
 } from "./webhook-retry.constants";
+import { DistributedCronLock } from '../common/locks';
 
 @Injectable()
 export class WebhookRetryScheduler {
@@ -40,6 +41,7 @@ export class WebhookRetryScheduler {
    * event N+1 before event N has either succeeded or been quarantined.
    */
   @Cron(CronExpression.EVERY_MINUTE)
+  @DistributedCronLock({ windowMs: 60000 })
   async retryFailedWebhooks(): Promise<void> {
     const pending = await this.logRepo.getPendingRetries(
       WEBHOOK_MAX_DELIVERY_ATTEMPTS,

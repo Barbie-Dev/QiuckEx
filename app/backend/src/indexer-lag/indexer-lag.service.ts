@@ -4,6 +4,7 @@ import { AppConfigService } from "../config";
 import { HORIZON_BASE_URLS } from "../config/stellar.config";
 import { IndexerCheckpointRepository } from "../ingestion/indexer-checkpoint.repository";
 import { MetricsService } from "../metrics/metrics.service";
+import { DistributedCronLock } from '../common/locks';
 
 export type IndexerAlertLevel = "ok" | "warning" | "critical";
 export type DataFreshness = "live" | "stale";
@@ -67,6 +68,7 @@ export class IndexerLagService implements OnModuleInit {
   }
 
   @Cron(CronExpression.EVERY_MINUTE)
+  @DistributedCronLock({ windowMs: 60000 })
   async pollHorizon() {
     try {
       const res = await fetch(`${this.horizonUrl}`, {

@@ -42,6 +42,7 @@ export class RecurringPaymentsScheduler implements OnModuleInit {
    * Check for pending payments every minute
    */
   @Cron(CronExpression.EVERY_MINUTE)
+  @DistributedCronLock({ windowMs: 60000 })
   async checkAndExecutePendingPayments(): Promise<void> {
     try {
       this.logger.debug('Checking for pending recurring payments...');
@@ -75,6 +76,7 @@ export class RecurringPaymentsScheduler implements OnModuleInit {
    * Send payment due notifications 24 hours before scheduled date
    */
   @Cron(CronExpression.EVERY_HOUR)
+  @DistributedCronLock({ windowMs: 3600000 })
   async sendUpcomingPaymentNotifications(): Promise<void> {
     try {
       this.logger.debug('Checking for upcoming payment notifications...');

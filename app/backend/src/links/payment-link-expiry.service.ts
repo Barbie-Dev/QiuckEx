@@ -23,6 +23,7 @@ export class PaymentLinkExpiryService {
 
   // Run every 5 minutes to sweep expired open links. Idempotent by design.
   @Cron(CronExpression.EVERY_5_MINUTES, { name: 'payment-link-expiry-sweep', timeZone: 'UTC' })
+  @DistributedCronLock({ windowMs: 300000 })
   async handleCron(): Promise<void> {
     const runId = uuidv4();
     try {

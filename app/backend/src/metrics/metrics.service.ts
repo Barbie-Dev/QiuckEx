@@ -250,6 +250,58 @@ export class MetricsService implements OnModuleInit {
       // that is not covered by the bounded-label policy.
       this.assertAllMetricLabelsBounded();
 
+      this.deletionRequestsTotal = new client.Counter({
+        name: "privacy_deletion_requests_total",
+        help: "Deletion requests by status and proof source",
+        labelNames: ["status", "source"],
+      });
+      this.deletionProofFailuresTotal = new client.Counter({
+        name: "privacy_deletion_proof_failures_total",
+        help: "Rejected proof-of-control checks by bounded reason",
+        labelNames: ["reason"],
+      });
+      this.deletionRequestPhaseDuration = new client.Histogram({
+        name: "privacy_deletion_request_phase_seconds",
+        help: "Duration of deletion request phases",
+        labelNames: ["phase"],
+        buckets: [0.005, 0.025, 0.1, 0.5, 1, 2.5, 5],
+      });
+      this.retentionSweepRecordsTotal = new client.Counter({
+        name: "privacy_retention_sweep_records_total",
+        help: "Retention sweep record outcomes per category",
+        labelNames: ["category", "method", "outcome"],
+      });
+      this.retentionRecordsDue = new client.Gauge({
+        name: "privacy_retention_records_due",
+        help: "Records due for deletion in the last sweep planning, per category",
+        labelNames: ["category"],
+      });
+      this.retentionSweepDuration = new client.Histogram({
+        name: "privacy_retention_sweep_seconds",
+        help: "Duration of retention sweeps by mode",
+        labelNames: ["mode"],
+        buckets: [0.05, 0.25, 1, 5, 15, 60, 300],
+      });
+
+      this.register.registerMetric(this.deletionRequestsTotal);
+      this.register.registerMetric(this.deletionProofFailuresTotal);
+      this.register.registerMetric(this.deletionRequestPhaseDuration);
+      this.register.registerMetric(this.retentionSweepRecordsTotal);
+      this.register.registerMetric(this.retentionRecordsDue);
+      this.register.registerMetric(this.retentionSweepDuration);
+      this.cronLockAcquiredTotal = new client.Counter({
+        name: "cron_lock_acquired_total",
+        help: "Scheduled job runs that acquired the cross-replica lock",
+        labelNames: ["job"],
+      });
+      this.cronLockSkippedTotal = new client.Counter({
+        name: "cron_lock_skipped_total",
+        help: "Scheduled job ticks skipped because another replica owns the tick or coordination is unavailable",
+        labelNames: ["job"],
+      });
+      this.register.registerMetric(this.cronLockAcquiredTotal);
+      this.register.registerMetric(this.cronLockSkippedTotal);
+
       this.initialized = true;
     } catch {
       this.logger.error("Failed to initialize metrics");
@@ -567,6 +619,61 @@ export class MetricsService implements OnModuleInit {
     try {
       this.reconciliationConsecutiveFailures.set(count);
     } catch (error) {}
+  }
+
+  // Privacy: deletion requests and retention sweeps
+
+  recordDeletionRequest(status: string, source: string) {
+    if (!this.initialized || !this.deletionRequestsTotal) return;
+    try {
+      this.deletionRequestsTotal.labels(status, source).inc();
+    } catch {}
+  }
+
+  recordDeletionProofFailure(reason: "unknown" | "expired" | "invalid_signature") {
+    if (!this.initialized || !this.deletionProofFailuresTotal) return;
+    try {
+      this.deletionProofFailuresTotal.labels(reason).inc();
+    } catch {}
+  }
+
+  observeDeletionRequestPhase(phase: string, seconds: number) {
+    if (!this.initialized || !this.deletionRequestPhaseDuration) return;
+    try {
+      this.deletionRequestPhaseDuration.labels(phase).observe(seconds);
+    } catch {}
+  }
+
+  recordRetentionSweepRecord(category: string, method: string, outcome: string) {
+    if (!this.initialized || !this.retentionSweepRecordsTotal) return;
+    try {
+      this.retentionSweepRecordsTotal.labels(category, method, outcome).inc();
+    } catch {}
+  }
+
+  setRetentionRecordsDue(category: string, count: number) {
+    if (!this.initialized || !this.retentionRecordsDue) return;
+    try {
+      this.retentionRecordsDue.labels(category).set(count);
+    } catch {}
+  }
+
+  recordCronLock(job: string, outcome: "acquired" | "skipped") {
+    if (!this.initialized) return;
+    try {
+      if (outcome === "acquired") {
+        this.cronLockAcquiredTotal?.labels(job).inc();
+      } else {
+        this.cronLockSkippedTotal?.labels(job).inc();
+      }
+    } catch {}
+  }
+
+  observeRetentionSweepDuration(mode: string, seconds: number) {
+    if (!this.initialized || !this.retentionSweepDuration) return;
+    try {
+      this.retentionSweepDuration.labels(mode).observe(seconds);
+    } catch {}
   }
 }
 

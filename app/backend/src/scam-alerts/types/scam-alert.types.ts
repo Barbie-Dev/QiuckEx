@@ -46,4 +46,12 @@ export interface ScanResult {
 	mediumCount: number;
 	/** Number of low severity alerts */
 	lowCount: number;
+	/** Version of the rule set that produced this result */
+	ruleVersion: string;
+	/** Distinct rule ids behind the returned alerts, in evaluation order */
+	matchedRuleIds: ScamAlertType[];
+	/** Highest per-severity confidence among the returned alerts (0 when none) */
+	confidenceScore: number;
+	/** Allowlist override that suppressed alerts for this recipient, if any */
+	overrideId: string | null;
 }
