@@ -3,13 +3,15 @@ import { NextIntlClientProvider } from "next-intl";
 import { getLocale, getMessages } from "next-intl/server";
 import { Header } from "@/components/Header";
 import { StagingBanner } from "@/components/StagingBanner";
+import { FooterDiagnostics } from "@/components/FooterDiagnostics";
 import { EnvGuard } from "@/components/EnvGuard";
 import { OnboardingModal } from "@/components/onboarding/OnboardingModal";
 import { NotificationCenterProvider } from "@/components/NotificationCenterProvider";
 import { ErrorReportingShell } from "@/components/ErrorReportingShell";
 import { ThemeProvider, themeInitScript } from "@/components/ThemeProvider";
 import { BootstrapProvider } from "@/contexts/BootstrapContext";
-import { defaultLocale, getDirection, isLocale } from "@/i18n/config";
+import { FeatureFlagProvider } from "@/contexts/FeatureFlagContext";
+import { ServiceWorkerRegistration } from "@/components/ServiceWorkerRegistration";
 import "./globals.css";
 
 const siteUrl =
@@ -70,10 +72,11 @@ export default async function RootLayout({
         <script dangerouslySetInnerHTML={{ __html: themeInitScript }} />
       </head>
       <body className="bg-background text-foreground antialiased">
-        <NextIntlClientProvider locale={locale} messages={messages}>
-          <StagingBanner />
-          <ThemeProvider>
-            <BootstrapProvider>
+        <ServiceWorkerRegistration />
+        <StagingBanner />
+        <ThemeProvider>
+          <BootstrapProvider>
+            <FeatureFlagProvider>
               <NotificationCenterProvider>
                 <EnvGuard>
                   <Header />
@@ -86,7 +89,6 @@ export default async function RootLayout({
                       {children}
                     </main>
                   </ErrorReportingShell>
-                  <OnboardingModal />
 
                   <footer className="container mx-auto border-t border-border px-6 py-12 text-sm text-subtle">
                     <div className="flex flex-col items-center justify-between gap-6 md:flex-row">
@@ -101,14 +103,15 @@ export default async function RootLayout({
                         </a>
                         <a href="#">Terms</a>
                         <a href="#">Privacy</a>
+                        <FooterDiagnostics />
                       </div>
                     </div>
                   </footer>
                 </EnvGuard>
               </NotificationCenterProvider>
-            </BootstrapProvider>
-          </ThemeProvider>
-        </NextIntlClientProvider>
+            </FeatureFlagProvider>
+          </BootstrapProvider>
+        </ThemeProvider>
       </body>
     </html>
   );

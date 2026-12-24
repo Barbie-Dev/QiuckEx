@@ -4,6 +4,7 @@ import { Cron, CronExpression } from "@nestjs/schedule";
 import { MetricsService } from "../metrics/metrics.service";
 import { AlertingService } from "./alerting/alerting.service";
 import { SloService } from "./slo/slo.service";
+import { DistributedCronLock } from '../common/locks';
 
 /**
  * Publishes the evaluated SLO report and alert states as Prometheus series.
@@ -27,6 +28,7 @@ export class ObservabilityScheduler {
   ) {}
 
   @Cron(CronExpression.EVERY_MINUTE)
+  @DistributedCronLock({ windowMs: 60000 })
   async publishSloAndAlertState(): Promise<void> {
     try {
       const report = await this.sloService.getReport();

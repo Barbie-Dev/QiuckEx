@@ -1,7 +1,20 @@
-import { parsePaymentLink, ParseErrorCode } from './parse-payment-link';
+import { parsePaymentLink } from './parse-payment-link';
+import { IS_DEBUG_BUILD } from '../src/config/build';
 
 const QUICKEX_HOSTS = ['quickex.to', 'www.quickex.to'];
 const QUICKEX_SCHEME = 'quickex';
+
+/**
+ * Debug routes that expose internal state or allow arbitrary deep links to be
+ * injected. They are only reachable in development/internal builds; in
+ * production builds deep links targeting them are rejected.
+ */
+const DEBUG_ROUTES = new Set([
+  '/deep-link-debug',
+  '/notification-debug',
+  '/qa-smoke-checklist',
+  '/offline-queue-inspector',
+]);
 
 export interface DeepLinkRoute {
   pathname: string;
@@ -13,18 +26,16 @@ export type DeepLinkResolution =
   | { error: string; code?: ParseErrorCode | 'UNAUTHORIZED_PATH' | 'UNSUPPORTED_SCHEME' | 'PHISHING_SUSPECTED' }
   | { ignored: true };
 
-export interface DeepLinkResolutionMetrics {
-  event: 'deep_link_resolution';
-  success: boolean;
-  pathname?: string;
-  errorCode?: string;
-  latencyMs: number;
+function collectSearchParams(url: URL): Record<string, string> {
+  const params: Record<string, string> = {};
+  url.searchParams.forEach((value, key) => {
+    params[key] = value;
+  });
+  return params;
 }
 
-function logResolutionMetric(metric: DeepLinkResolutionMetrics): void {
-  if (__DEV__) {
-    console.log('[DeepLinkRouter]', JSON.stringify(metric));
-  }
+function splitSegments(pathname: string): string[] {
+  return pathname.replace(/^\/+/, '').split('/').filter(Boolean);
 }
 
 export function parseTransactionDeepLink(
@@ -39,20 +50,16 @@ export function parseTransactionDeepLink(
     }
 
     if (url.protocol === `${QUICKEX_SCHEME}:`) {
-      const segments = url.pathname
-        .replace(/^\/+/, '')
-        .split('/')
-        .filter(Boolean);
-      const isTransactionPath = url.hostname === 'transaction';
-      if (isTransactionPath && segments.length >= 1) {
-        const params: Record<string, string> = {};
-        url.searchParams.forEach((value, key) => {
-          // Exclude any redirect / external URLs
-          if (!key.toLowerCase().includes('redirect') && !key.toLowerCase().includes('callback')) {
-            params[key] = value;
-          }
-        });
-        return { id: segments[0], params };
+      // The WHATWG URL parser treats the first segment of a scheme URL as the
+      // hostname (e.g. quickex://transaction/12345 -> hostname = 'transaction',
+      // pathname = '/12345'). Combine the hostname with the pathname segments
+      // so both the canonical form and the explicit-path form resolve.
+      const segments = [
+        ...(url.hostname ? [url.hostname] : []),
+        ...splitSegments(url.pathname),
+      ];
+      if (segments.length >= 2 && segments[0] === 'transaction') {
+        return { id: segments[1], params: collectSearchParams(url) };
       }
     }
 
@@ -60,18 +67,9 @@ export function parseTransactionDeepLink(
       (url.protocol === 'https:' || url.protocol === 'http:') &&
       QUICKEX_HOSTS.includes(url.hostname)
     ) {
-      const segments = url.pathname
-        .replace(/^\/+/, '')
-        .split('/')
-        .filter(Boolean);
+      const segments = splitSegments(url.pathname);
       if (segments.length >= 2 && segments[0] === 'transaction') {
-        const params: Record<string, string> = {};
-        url.searchParams.forEach((value, key) => {
-          if (!key.toLowerCase().includes('redirect') && !key.toLowerCase().includes('callback')) {
-            params[key] = value;
-          }
-        });
-        return { id: segments[1], params };
+        return { id: segments[1], params: collectSearchParams(url) };
       }
     }
   } catch {
@@ -80,9 +78,9 @@ export function parseTransactionDeepLink(
   return null;
 }
 
-export function isQuickExLink(raw: string): boolean {
+export function isQuickExLink(lint: string): boolean {
   try {
-    const url = new URL(raw);
+    const url = new URL(link);
     return (
       url.protocol === `${QUICKEX_SCHEME}:` ||
       ((url.protocol === 'https:' || url.protocol === 'http:') &&
@@ -98,15 +96,15 @@ function looksLikePaymentLink(raw: string): boolean {
     const url = new URL(raw);
 
     if (url.protocol === `${QUICKEX_SCHEME}:`) {
-      if (url.hostname === 'transaction') {
-        return false;
-      }
-      const segments = url.pathname.replace(/^\/+/, '').split('/').filter(Boolean);
-      return segments.length === 0 || url.hostname !== 'transaction';
+      const segments = [
+        ...(url.hostname ? [url.hostname] : []),
+        ...splitSegments(url.pathname),
+      ];
+      return segments.length === 0 || segments[0] !== 'transaction';
     }
 
     if ((url.protocol === 'https:' || url.protocol === 'http:') && QUICKEX_HOSTS.includes(url.hostname)) {
-      const segments = url.pathname.replace(/^\/+/, '').split('/').filter(Boolean);
+      const segments = splitSegments(url.pathname);
       return segments.length === 0 || segments[0] !== 'transaction';
     }
 
@@ -123,25 +121,21 @@ export function resolveDeepLink(raw: string): DeepLinkResolution {
     return { ignored: true };
   }
 
-  // 1. Phishing & Scheme Pre-validation
-  try {
-    const parsedUrl = new URL(trimmed);
-    const validSchemes = [`${QUICKEX_SCHEME}:`, 'https:', 'http:'];
-    if (!validSchemes.includes(parsedUrl.protocol)) {
-      const latencyMs = Date.now() - startTime;
-      logResolutionMetric({
-        event: 'deep_link_resolution',
-        success: false,
-        errorCode: 'UNSUPPORTED_SCHEME',
-        latencyMs,
-      });
-      return {
-        error: `Unsupported scheme: ${parsedUrl.protocol}`,
-        code: 'UNSUPPORTED_SCHEME',
-      };
+  // Reject deep links targeting debug routes in production builds. Debug
+  // routes are not registered there, so they must never be routable.
+  if (!IS_DEBUG_BUILD) {
+    try {
+      const url = new URL(trimmed);
+      const segments = splitSegments(url.pathname);
+      const firstSegment = segments[0] ? `/${segments[0]}` : '';
+      // The scheme form (quickex://deep-link-debug) puts the route in the host.
+      const hostSegment = url.hostname ? `/${url.hostname}` : '';
+      if (DEBUG_ROUTES.has(firstSegment) || DEBUG_ROUTES.has(hostSegment)) {
+        return { error: 'Unsupported or expired QuickEx link.' };
+      }
+    } catch {
+      // fall through to normal resolution
     }
-  } catch {
-    // Fall through if not a standard parseable URL
   }
 
   const paymentResult = parsePaymentLink(trimmed);

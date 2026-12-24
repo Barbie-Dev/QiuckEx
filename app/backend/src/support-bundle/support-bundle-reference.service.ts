@@ -11,6 +11,7 @@ import {
   SupportBundleReferenceTargetType,
 } from './dto/support-bundle-reference.dto';
 import { SupportBundleReferenceRecord } from './support-bundle-reference.types';
+import { DistributedCronLock } from '../common/locks';
 
 const DEFAULT_TTL_DAYS = 30;
 const TABLE_NAME = 'support_bundle_references';
@@ -104,6 +105,7 @@ export class SupportBundleReferenceService {
    * even if a caller bypasses the lazy expiry check in findById/findByTarget.
    */
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
+  @DistributedCronLock({ windowMs: 86400000 })
   async cleanupExpired(): Promise<number> {
     const now = new Date().toISOString();
 

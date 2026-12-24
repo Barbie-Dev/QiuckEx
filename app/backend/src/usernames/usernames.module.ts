@@ -1,37 +1,26 @@
 import { Module } from "@nestjs/common";
 
 import { SupabaseModule } from "../supabase/supabase.module";
-import { FeatureFlagsModule } from "../feature-flags/feature-flags.module";
-import { MetricsModule } from "../metrics/metrics.module";
+import { ProfileController } from "./profile.controller";
 import { UsernamesController } from "./usernames.controller";
 import { UsernamesService } from "./usernames.service";
 import { DiscoveryCacheService } from "./cache/discovery-cache.service";
-import { UsernameRankingService } from "./username-ranking.service";
-import { UsernameReconciliationService } from "./username-reconciliation.service";
-import { UsernameReconciliationController } from "./username-reconciliation.controller";
-import { KeyRotationService } from "./key-rotation.service";
+import {
+  SupabaseUsernamesRepository,
+  USERNAMES_REPOSITORY,
+} from "./usernames.repository";
 
 @Module({
-  imports: [SupabaseModule, FeatureFlagsModule, MetricsModule],
-  controllers: [UsernamesController, UsernameReconciliationController],
+  imports: [SupabaseModule],
+  controllers: [UsernamesController, ProfileController],
   providers: [
     UsernamesService,
     DiscoveryCacheService,
-    UsernameRankingService,
-    UsernameReconciliationService,
-    KeyRotationService,
+    {
+      provide: USERNAMES_REPOSITORY,
+      useClass: SupabaseUsernamesRepository,
+    },
   ],
-  exports: [
-    UsernamesService,
-    UsernameRankingService,
-    UsernameReconciliationService,
-    KeyRotationService,
-  ],
-  exports: [
-    UsernamesService,
-    DiscoveryCacheService,
-    UsernameRankingService,
-    UsernameReconciliationService,
-  ],
+  exports: [UsernamesService],
 })
 export class UsernamesModule {}

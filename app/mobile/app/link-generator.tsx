@@ -1,7 +1,6 @@
 import { StrKey } from "@stellar/stellar-base";
 import * as Clipboard from "expo-clipboard";
-import Constants from "expo-constants";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
     AccessibilityInfo,
@@ -18,17 +17,9 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { QRPreviewModal } from "../components/QRPreviewModal";
-import {
-  createSubmissionGuard,
-  createSubmissionKey,
-} from "../utils/submissionGuard";
+import { API_URL } from "../src/config/build";
 import { useTheme } from "../src/theme/ThemeContext";
 import { useNetworkStatus } from "../hooks/use-network-status";
-
-const API_BASE_URL =
-  (Constants.expoConfig?.extra?.apiUrl as string | undefined) ??
-  process.env["EXPO_PUBLIC_API_URL"] ??
-  "http://localhost:4000";
 
 type VerifiedAsset = {
   code: string;
@@ -79,7 +70,7 @@ export default function LinkGeneratorScreen() {
     (async () => {
       setAssetsLoading(true);
       try {
-        const res = await fetch(`${API_BASE_URL}/stellar/verified-assets`);
+        const res = await fetch(`${API_URL}/stellar/verified-assets`);
         if (!res.ok) throw new Error("HTTP " + res.status);
         const json = await res.json();
         if (!cancelled) {
@@ -189,7 +180,7 @@ export default function LinkGeneratorScreen() {
 
     setLoading(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/links/metadata`, {
+      const res = await fetch(`${API_URL}/links/metadata`, {
         method: "POST",
         headers: {
           "Content-Type": "application/json",

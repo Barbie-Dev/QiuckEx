@@ -4,6 +4,7 @@
  * Stellar public key from localStorage or environment variables.
  */
 import { cacheInvalidator } from './cacheInvalidation';
+import { setAccountPublicKey } from './accountEpoch';
 
 const DEFAULT_PUBLIC_KEY =
   "GAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
@@ -62,7 +63,29 @@ export function setActivePublicKey(publicKey: string): void {
     window.localStorage.setItem(PUBLIC_KEY_STORAGE_CANDIDATES[0], trimmed);
   }
 
+  // Epoch first, so in-flight requests for the previous account are aborted
+  // before listeners react to the switch.
+  setAccountPublicKey(trimmed);
   cacheInvalidator.invalidate("account_switched", { publicKey: trimmed });
+}
+
+/**
+ * Wallet disconnected: drop the stored key and purge account-scoped state
+ * immediately, so nothing from the previous account stays rendered or cached.
+ */
+export function disconnectActiveAccount(): void {
+  if (typeof window !== "undefined") {
+    for (const key of PUBLIC_KEY_STORAGE_CANDIDATES) {
+      window.localStorage.removeItem(key);
+    }
+  }
+  setAccountPublicKey(null);
+  cacheInvalidator.invalidate("account_switched", {});
+}
+
+// Seed the account epoch from storage so account-scoped keys are right on first load.
+if (typeof window !== "undefined") {
+  setAccountPublicKey(resolveAuthenticatedPublicKey());
 }
 
 /** Subscribe to active-account changes; returns an unsubscribe function. */

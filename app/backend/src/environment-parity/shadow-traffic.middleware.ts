@@ -1,7 +1,51 @@
 import { Injectable, Logger, NestMiddleware } from "@nestjs/common";
+import { createHash } from "crypto";
 import { Request, Response, NextFunction } from "express";
 import { AppConfigService } from "../config/app-config.service";
 import { MetricsService } from "../metrics/metrics.service";
+
+/** Only read-only methods may ever be mirrored. */
+const SHADOW_SAFE_METHODS = new Set(["GET", "HEAD"]);
+
+/**
+ * Routes that must never be shadowed, even when listed in
+ * SHADOW_TRAFFIC_ENDPOINTS. Matched as path prefixes (case-insensitive).
+ */
+const SHADOW_DENIED_PREFIXES = [
+  "/admin",
+  "/api-keys",
+  "/privacy",
+  "/transactions/submit",
+];
+
+/** Hard timeout for a single shadow request. */
+export const SHADOW_REQUEST_TIMEOUT_MS = 500;
+
+/** Maximum number of shadow requests in flight at once. */
+export const SHADOW_MAX_IN_FLIGHT = 20;
+
+/**
+ * Headers that carry credentials or wallet signatures. Stripped before any
+ * request is mirrored.
+ */
+const SENSITIVE_HEADERS = new Set([
+  "authorization",
+  "proxy-authorization",
+  "x-api-key",
+  "cookie",
+  "set-cookie",
+  "x-auth-token",
+  "access-token",
+  "x-wallet-signature",
+  "x-wallet-address",
+  "x-signature",
+  "x-quickex-signature",
+  "x-qx-signature",
+  "x-anchor-signature",
+  "x-webhook-signature",
+  "x-hub-signature",
+  "x-hub-signature-256",
+]);
 
 /**
  * ShadowTrafficMiddleware duplicates read-only requests to production
@@ -22,6 +66,7 @@ import { MetricsService } from "../metrics/metrics.service";
 export class ShadowTrafficMiddleware implements NestMiddleware {
   private readonly logger = new Logger(ShadowTrafficMiddleware.name);
   private shadowEndpoints: Set<string>;
+  private inFlight = 0;
 
   constructor(
     private readonly config: AppConfigService,
@@ -43,8 +88,13 @@ export class ShadowTrafficMiddleware implements NestMiddleware {
       return next();
     }
 
-    // Only shadow GET requests (read-only)
-    if (req.method !== "GET") {
+    // Only shadow read-only methods; mutating methods are never mirrored.
+    if (!SHADOW_SAFE_METHODS.has(req.method.toUpperCase())) {
+      return next();
+    }
+
+    // Explicitly deny sensitive or mutating routes.
+    if (this.isDeniedPath(req.path)) {
       return next();
     }
 
@@ -54,8 +104,19 @@ export class ShadowTrafficMiddleware implements NestMiddleware {
       return next();
     }
 
-    // Apply sampling rate
-    if (!this.shouldSample()) {
+    // Apply deterministic sampling rate
+    if (!this.shouldSample(req.originalUrl)) {
+      this.metricsService.recordShadowTrafficRequest(
+        req.method,
+        req.path,
+        res.statusCode,
+        "skipped",
+      );
+      return next();
+    }
+
+    // Bound concurrency: drop the shadow rather than queue it.
+    if (this.inFlight >= SHADOW_MAX_IN_FLIGHT) {
       this.metricsService.recordShadowTrafficRequest(
         req.method,
         req.path,
@@ -73,6 +134,16 @@ export class ShadowTrafficMiddleware implements NestMiddleware {
   }
 
   /**
+   * Whether the path falls under a denied (sensitive/mutating) prefix
+   */
+  private isDeniedPath(path: string): boolean {
+    const normalized = path.toLowerCase();
+    return SHADOW_DENIED_PREFIXES.some(
+      (prefix) => normalized === prefix || normalized.startsWith(`${prefix}/`),
+    );
+  }
+
+  /**
    * Check if the endpoint should be shadowed
    */
   private shouldShadowEndpoint(path: string): boolean {
@@ -85,11 +156,16 @@ export class ShadowTrafficMiddleware implements NestMiddleware {
   }
 
   /**
-   * Determine if this request should be sampled based on sample rate
+   * Deterministic sampling: the same URL always gets the same decision for a
+   * given sample rate, so results are reproducible across runs.
    */
-  private shouldSample(): boolean {
+  private shouldSample(key: string): boolean {
     const sampleRate = this.config.shadowTrafficSampleRate;
-    return Math.random() < sampleRate;
+    if (sampleRate <= 0) return false;
+    if (sampleRate >= 1) return true;
+    const digest = createHash("sha256").update(key).digest();
+    const bucket = digest.readUInt32BE(0) / 0x100000000;
+    return bucket < sampleRate;
   }
 
   /**
@@ -114,9 +190,13 @@ export class ShadowTrafficMiddleware implements NestMiddleware {
       `Shadowing request: ${req.method} ${req.path} -> ${shadowUrl}`,
     );
 
-    // Fire and forget - use fetch with timeout
+    // Fire and forget - use fetch with a hard timeout
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 5000); // 5 second timeout
+    const timeoutId = setTimeout(
+      () => controller.abort(),
+      SHADOW_REQUEST_TIMEOUT_MS,
+    );
+    this.inFlight++;
 
     fetch(shadowUrl, {
       method: req.method,
@@ -125,6 +205,7 @@ export class ShadowTrafficMiddleware implements NestMiddleware {
     })
       .then((response) => {
         clearTimeout(timeoutId);
+        this.inFlight--;
         this.metricsService.recordShadowTrafficRequest(
           req.method,
           req.path,
@@ -137,6 +218,7 @@ export class ShadowTrafficMiddleware implements NestMiddleware {
       })
       .catch((error) => {
         clearTimeout(timeoutId);
+        this.inFlight--;
         this.metricsService.recordShadowTrafficRequest(
           req.method,
           req.path,
@@ -160,19 +242,10 @@ export class ShadowTrafficMiddleware implements NestMiddleware {
    * Never forward authentication tokens or API keys to production
    */
   private sanitiseHeaders(headers: Request["headers"]): Record<string, string> {
-    const sensitiveHeaders = new Set([
-      "authorization",
-      "x-api-key",
-      "cookie",
-      "set-cookie",
-      "x-auth-token",
-      "access-token",
-    ]);
-
     const sanitized: Record<string, string> = {};
 
     for (const [key, value] of Object.entries(headers)) {
-      if (sensitiveHeaders.has(key.toLowerCase())) {
+      if (SENSITIVE_HEADERS.has(key.toLowerCase())) {
         continue; // Skip sensitive headers
       }
 
