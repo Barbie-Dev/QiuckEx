@@ -15,7 +15,6 @@ lerna-debug.log*
 
 # Lockfiles
 yarn.lock
-pnpm-lock.yaml
 pnpm-lock.json
 npm-shrinkwrap.json
 package-json.lock
@@ -78,6 +77,7 @@ reports/*
 kp.json
 .turbo/
 .claude/
+.trae/
 local-commit-pr-notes.md
 feat/be-release-pipeline
 .turbo
@@ -95,4 +95,6 @@ main
 .secrets.baseline.new
 .gitleaks-report.json
 
-docker-compose.override.yml
+# Local tools
+.tools/
+

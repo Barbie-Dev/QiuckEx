@@ -1,6 +1,8 @@
 import { Module, forwardRef } from "@nestjs/common";
+import { IdempotencyModule } from "../common/idempotency/idempotency.module";
 import { LinksController } from "./links.controller";
 import { LinksService } from "./links.service";
+import { LinkMetadataIdempotencyService } from "./link-metadata-idempotency.service";
 import { BulkPaymentLinksController } from "./bulk-payment-links.controller";
 import { BulkPaymentLinksService } from "./bulk-payment-links.service";
 import { RecurringPaymentsController } from "./recurring-payments.controller";
@@ -14,6 +16,10 @@ import { RecurringLinkTemplateScheduler } from "./recurring-link-template.schedu
 import { PaymentLinkController } from "./payment-link.controller";
 import { PaymentLinkService } from "./payment-link.service";
 import { PaymentLinkExpiryService } from './payment-link-expiry.service';
+import {
+  PAYMENT_LINKS_REPOSITORY,
+  SupabasePaymentLinksRepository,
+} from "./payment-links.repository";
 import { SupabaseModule } from "../supabase/supabase.module";
 import { StellarModule } from "../stellar/stellar.module";
 import { ApiKeysModule } from "../api-keys/api-keys.module";
@@ -23,9 +29,7 @@ import { PrivacyModule } from "../privacy/privacy.module";
 import { TransactionsModule } from "../transactions/transactions.module";
 import { AuditModule } from "../audit/audit.module";
 import { MetricsModule } from "../metrics/metrics.module";
-import { MerchantPaymentPreferencesController } from "./merchant-payment-preferences.controller";
-import { MerchantPaymentPreferencesRepository } from "./merchant-payment-preferences.repository";
-import { MerchantPaymentPreferencesService } from "./merchant-payment-preferences.service";
+import { UsernamesModule } from "../usernames/usernames.module";
 
 @Module({
   controllers: [
@@ -37,6 +41,7 @@ import { MerchantPaymentPreferencesService } from "./merchant-payment-preference
   ],
   providers: [
     LinksService,
+    LinkMetadataIdempotencyService,
     PaymentLinkExpiryService,
     BulkPaymentLinksService,
     RecurringPaymentsService,
@@ -47,8 +52,10 @@ import { MerchantPaymentPreferencesService } from "./merchant-payment-preference
     RecurringLinkTemplateRepository,
     RecurringLinkTemplateScheduler,
     PaymentLinkService,
-    MerchantPaymentPreferencesRepository,
-    MerchantPaymentPreferencesService,
+    {
+      provide: PAYMENT_LINKS_REPOSITORY,
+      useClass: SupabasePaymentLinksRepository,
+    },
   ],
   exports: [
     LinksService,
@@ -63,6 +70,7 @@ import { MerchantPaymentPreferencesService } from "./merchant-payment-preference
     PaymentLinkService,
   ],
   imports: [
+    IdempotencyModule,
     SupabaseModule,
     StellarModule,
     ApiKeysModule,
@@ -72,6 +80,7 @@ import { MerchantPaymentPreferencesService } from "./merchant-payment-preference
     AuditModule,
     MetricsModule,
     forwardRef(() => JobQueueModule),
+    UsernamesModule,
   ],
 })
 export class LinksModule {}

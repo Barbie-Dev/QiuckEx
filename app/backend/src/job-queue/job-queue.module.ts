@@ -15,8 +15,10 @@ import { CancellationStore } from "./cancellation-token";
 import { JobQueueInitializer } from "./job-queue-initializer.service";
 import { JobAdminController } from "./job-admin.controller";
 import { JobQueueMetricsService } from "./job-queue-metrics.service";
+import { DeadLetterQueueMonitorService } from "./dead-letter-monitor.service";
 import { SupabaseModule } from "../supabase/supabase.module";
 import { NotificationsModule } from "../notifications/notifications.module";
+import { NotificationPreferencesRepository } from "../notifications/notification-preferences.repository";
 import { LinksModule } from "../links/links.module";
 import { ReconciliationModule } from "../reconciliation/reconciliation.module";
 import { IngestionModule } from "../ingestion/ingestion.module";
@@ -24,14 +26,16 @@ import { ReceiptsModule } from "../receipts/receipts.module";
 import { AuthModule } from "../auth/auth.module";
 import { MetricsModule } from "../metrics/metrics.module";
 import { ApiKeysModule } from "../api-keys/api-keys.module";
+import { FiatRampsModule } from "../fiat-ramps/fiat-ramps.module";
+import { ExportStorageModule } from "../exports/export-storage.module";
+import { SentryModule } from "../sentry";
 import {
   WebhookDeliveryHandler,
   RecurringPaymentHandler,
   ExportGenerationHandler,
   ReconciliationHandler,
   StellarReconnectHandler,
-  TemplateExecutionHandler,
-  DerivedRecordRepairHandler,
+  Sep24StatusPollHandler,
 } from "./handlers";
 
 /**
@@ -45,6 +49,7 @@ import {
  * - CancellationStore: Cancellation token management
  * - JobQueueInitializer: Registers all job handlers at startup
  * - JobQueueMetricsService: Prometheus metrics for job lifecycle events
+ * - JobRetentionService: Bounded, paginated cleanup of terminal job records
  * - JobAdminController: Admin API endpoints for job monitoring and management
  * - WebhookDeliveryHandler: Handler for webhook delivery jobs
  * - RecurringPaymentHandler: Handler for recurring payment jobs
@@ -58,11 +63,13 @@ import {
     AuthModule,
     MetricsModule,
     ApiKeysModule,
+    ExportStorageModule,
+    SentryModule,
     forwardRef(() => NotificationsModule),
     forwardRef(() => LinksModule),
     forwardRef(() => ReconciliationModule),
     forwardRef(() => IngestionModule),
-    ReceiptsModule,
+    forwardRef(() => FiatRampsModule),
   ],
   controllers: [JobAdminController],
   providers: [
@@ -74,13 +81,14 @@ import {
     CancellationStore,
     JobQueueInitializer,
     JobQueueMetricsService,
+    DeadLetterQueueMonitorService,
     WebhookDeliveryHandler,
     RecurringPaymentHandler,
     ExportGenerationHandler,
     ReconciliationHandler,
     StellarReconnectHandler,
-    TemplateExecutionHandler,
-    DerivedRecordRepairHandler,
+    Sep24StatusPollHandler,
+    NotificationPreferencesRepository,
   ],
   exports: [
     JobQueueService,
@@ -88,13 +96,13 @@ import {
     JobRepository,
     JobReplayRepository,
     JobQueueMetricsService,
+    JobRetentionService,
     WebhookDeliveryHandler,
     RecurringPaymentHandler,
     ExportGenerationHandler,
     ReconciliationHandler,
     StellarReconnectHandler,
-    TemplateExecutionHandler,
-    DerivedRecordRepairHandler,
+    Sep24StatusPollHandler,
   ],
 })
 export class JobQueueModule {}

@@ -1,6 +1,14 @@
 "use client";
 
+import { createContext, useContext, useState, useEffect, useMemo, useSyncExternalStore, ReactNode } from 'react';
+import {
+  accountNamespace,
+  accountScopedStorageKey,
+  getAccountState,
+  subscribeAccountEpoch,
+} from '@/lib/accountEpoch';
 import { createContext, useContext, useState, useEffect, ReactNode } from 'react';
+import { logError } from "@/lib/logger";
 
 export type WatchlistItem = {
   id: string;
@@ -20,51 +28,80 @@ const WatchlistContext = createContext<WatchlistContextType | undefined>(undefin
 
 const WATCHLIST_STORAGE_KEY = 'quickex-marketplace-watchlist';
 
-export function WatchlistProvider({ children }: { children: ReactNode }) {
-  const [watchlist, setWatchlist] = useState<WatchlistItem[]>([]);
+/**
+ * Watchlist items tagged with the account namespace they belong to. Items are
+ * only exposed when the namespace matches the active account, so a switch never
+ * shows the previous account's watchlist, even for one render.
+ */
+type WatchlistState = { namespace: string; items: WatchlistItem[] };
 
-  // Load watchlist from localStorage on mount
+const subscribeAccount = subscribeAccountEpoch;
+const getAccountSnapshot = () => getAccountState().epoch;
+
+export function WatchlistProvider({ children }: { children: ReactNode }) {
+  // Re-render whenever the active account changes.
+  useSyncExternalStore(subscribeAccount, getAccountSnapshot, getAccountSnapshot);
+  const namespace = accountNamespace(getAccountState().publicKey);
+  const storageKey = accountScopedStorageKey(WATCHLIST_STORAGE_KEY, getAccountState().publicKey);
+
+  // An empty namespace marks "not loaded yet": nothing is shown or saved until the load effect runs.
+  const [state, setState] = useState<WatchlistState>({ namespace: '', items: [] });
+
+  // Load the watchlist for the active account. Runs again on every switch.
   useEffect(() => {
+    let items: WatchlistItem[] = [];
     try {
-      const stored = localStorage.getItem(WATCHLIST_STORAGE_KEY);
+      const stored = localStorage.getItem(storageKey);
       if (stored) {
         const parsed: { id: string; username: string; addedAt: string }[] = JSON.parse(stored);
         // Convert date strings back to Date objects
-        const watchlistWithDates = parsed.map((item) => ({
+        items = parsed.map((item) => ({
           ...item,
           addedAt: new Date(item.addedAt)
         }));
-        setWatchlist(watchlistWithDates);
       }
     } catch (error) {
-      console.error('Failed to load watchlist from localStorage:', error);
+      logError('Failed to load watchlist from localStorage:', error);
     }
-  }, []);
+    setState({ namespace, items });
+  }, [namespace, storageKey]);
 
-  // Save watchlist to localStorage whenever it changes
+  const watchlist = useMemo(
+    () => (state.namespace === namespace ? state.items : []),
+    [state, namespace],
+  );
+
+  // Save only items that belong to the namespace they were loaded for.
   useEffect(() => {
-    try {
-      localStorage.setItem(WATCHLIST_STORAGE_KEY, JSON.stringify(watchlist));
-    } catch (error) {
-      console.error('Failed to save watchlist to localStorage:', error);
+    if (state.namespace !== namespace) {
+      return;
     }
-  }, [watchlist]);
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(state.items));
+    } catch (error) {
+      logError('Failed to save watchlist to localStorage:', error);
+    }
+  }, [state, namespace, storageKey]);
 
   const addToWatchlist = (id: string, username: string) => {
-    setWatchlist(prev => {
+    setState(prev => {
+      const current = prev.namespace === namespace ? prev.items : [];
       // Don't add if already exists
-      if (prev.some(item => item.id === id)) return prev;
+      if (current.some(item => item.id === id)) return { namespace, items: current };
 
-      return [...prev, {
+      return { namespace, items: [...current, {
         id,
         username,
         addedAt: new Date()
-      }];
+      }] };
     });
   };
 
   const removeFromWatchlist = (id: string) => {
-    setWatchlist(prev => prev.filter(item => item.id !== id));
+    setState(prev => {
+      const current = prev.namespace === namespace ? prev.items : [];
+      return { namespace, items: current.filter(item => item.id !== id) };
+    });
   };
 
   const isInWatchlist = (id: string) => {

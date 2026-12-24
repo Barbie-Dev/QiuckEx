@@ -4,6 +4,7 @@ import {
   EnvironmentParityService,
   ParityCheckResult,
 } from "./environment-parity.service";
+import { RateLimitTier } from "../auth/decorators/rate-limit-group.decorator";
 
 interface ParityStatusResponse {
   success: boolean;
@@ -27,14 +28,32 @@ interface HealthResponse {
   };
 }
 
+interface DeployFreezeResponse {
+  success: boolean;
+  data: DeployFreezeState;
+}
+
+interface SwitchStatusResponse {
+  success: boolean;
+  data: BlueGreenSwitchStatus;
+}
+
 @ApiTags("Environment Parity")
-@Controller("api/environment-parity")
+// Canonical prefix is an unprefixed resource path — see docs/ROUTING-CONVENTIONS.md.
+// The former `api/environment-parity` prefix was removed: nothing called it over HTTP
+// (rc-validation reaches this module through EnvironmentParityService, not the router).
+@Controller("environment-parity")
 export class EnvironmentParityController {
   private readonly logger = new Logger(EnvironmentParityController.name);
 
-  constructor(private readonly parityService: EnvironmentParityService) {}
+  constructor(
+    private readonly parityService: EnvironmentParityService,
+    private readonly deployFreezeService: DeployFreezeService,
+    private readonly blueGreenSwitchService: BlueGreenSwitchService,
+  ) {}
 
   @Get("status")
+  @RateLimitTier("public-read")
   @ApiOperation({ summary: "Get environment parity check status" })
   @ApiResponse({ status: 200, description: "Returns parity check results" })
   getParityStatus(): ParityStatusResponse {
@@ -55,6 +74,7 @@ export class EnvironmentParityController {
   }
 
   @Get("health")
+  @RateLimitTier("public-read")
   @ApiOperation({ summary: "Quick health check for environment parity" })
   @ApiResponse({ status: 200, description: "Returns health status" })
   getHealth(): HealthResponse {
@@ -68,6 +88,34 @@ export class EnvironmentParityController {
         failedChecks: failed,
         totalChecks: results.length,
       },
+    };
+  }
+
+  @Get("deploy-freeze")
+  @ApiOperation({
+    summary: "Get the current deploy freeze (deployment hold) state",
+    description:
+      "Reports whether automatic production promotion is held, who set the hold, and any audited overrides.",
+  })
+  @ApiResponse({ status: 200, description: "Returns deploy freeze state" })
+  getDeployFreeze(): DeployFreezeResponse {
+    return {
+      success: true,
+      data: this.deployFreezeService.getState(),
+    };
+  }
+
+  @Get("switch-status")
+  @ApiOperation({
+    summary: "Get blue-green traffic switch status",
+    description:
+      "Reports the currently active slot, the readiness of the target slot, and the outcome of the last switch attempt.",
+  })
+  @ApiResponse({ status: 200, description: "Returns switch status" })
+  getSwitchStatus(): SwitchStatusResponse {
+    return {
+      success: true,
+      data: this.blueGreenSwitchService.getStatus(),
     };
   }
 }

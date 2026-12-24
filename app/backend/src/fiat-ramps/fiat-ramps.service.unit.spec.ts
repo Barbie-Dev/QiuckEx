@@ -1,167 +1,476 @@
-jest.mock('@stellar/stellar-sdk', () => ({
-  StellarTomlResolver: { resolve: jest.fn() },
-}));
+/**
+ * FiatRampsService – Unit Tests
+ *
+ * Covers:
+ *   - Deposit initiation via real SEP-24 handshake (discovery → SEP-10 → initiation)
+ *   - Withdrawal initiation via real SEP-24 handshake
+ *   - Error handling for unsupported assets, auth failures, unreachable anchors
+ *   - Error classification (400 client errors vs 502 auth failures vs 500 internal)
+ */
 
-import { StellarTomlResolver } from '@stellar/stellar-sdk';
-import { BadRequestException, ServiceUnavailableException } from '@nestjs/common';
+import { Test, TestingModule } from '@nestjs/testing';
+import { HttpException } from '@nestjs/common';
 import { FiatRampsService } from './fiat-ramps.service';
+import { Sep24TransactionRepository } from './sep24-transaction.repository';
+import { AnchorClientService } from './anchor-client.service';
+import { AppConfigService } from '../config/app-config.service';
+import {
+  Sep24InternalStatus,
+  AnchorDiscoveryError,
+  Sep10AuthError,
+  Sep24InitiationError,
+} from './types/sep24.types';
 
-const domain = 'anchor.example.com';
-const account = `G${'A'.repeat(55)}`;
-const signedChallenge = 'signed-sep10-challenge';
-const toml = {
-  NAME: 'Example Anchor',
-  NETWORK_PASSPHRASE: 'Test SDF Network ; September 2015',
-  WEB_AUTH_ENDPOINT: 'https://anchor.example.com/auth',
-  TRANSFER_SERVER_SEP0024: 'https://anchor.example.com/sep24',
-  KYC_SERVER: 'https://anchor.example.com/sep12',
+// ─── Mocks ────────────────────────────────────────────────────────────────────
+
+const mockSep24Repository = {
+  create: jest.fn(),
+  findByAnchorTransactionId: jest.fn(),
+  updateStatus: jest.fn(),
 };
 
-function jsonResponse(body: unknown, status = 200): Response {
-  return {
-    ok: status >= 200 && status < 300,
-    status,
-    json: async () => body,
-  } as Response;
+const mockAnchorClient = {
+  discoverAnchorCapabilities: jest.fn(),
+  performSep10Auth: jest.fn(),
+  initiateSep24Transaction: jest.fn(),
+};
+
+const mockAppConfig = {
+  stellarNetworkPassphrase: 'Test SDF Network ; September 2015',
+  stellarSecretKey: 'SCX6A3F3XCFW7IT3MY6DSZWULY4U6O5PZHILY3SAPU4QZIHUEO7JZLLS',
+  anchorDirectoryJson: JSON.stringify([
+    { domain: 'us.anchor.org', name: 'US Anchor', type: 'cash', supportedCountries: ['US'] },
+    { domain: 'eu.anchor.org', name: 'EU Anchor', type: 'bank_transfer', supportedCountries: ['DE'] },
+  ]),
+};
+
+// ─── Helpers ──────────────────────────────────────────────────────────────────
+
+function mockSuccessFlow() {
+  mockAnchorClient.discoverAnchorCapabilities.mockResolvedValue({
+    transferServer: 'https://test.anchor.org/sep24',
+    authServer: 'https://test.anchor.org/auth',
+    supportedAssets: ['USDC', 'EURC', 'XLM'],
+  });
+
+  mockAnchorClient.performSep10Auth.mockResolvedValue('fake-jwt-token');
+
+  mockAnchorClient.initiateSep24Transaction.mockResolvedValue({
+    type: 'interactive_customer_info_needed',
+    url: 'https://test.anchor.org/sep24/interactive/form/abc123',
+    id: 'anchor-tx-001',
+    message: 'Please complete the form',
+  });
+
+  mockSep24Repository.create.mockResolvedValue({
+    id: 'uuid-001',
+    anchor_transaction_id: 'anchor-tx-001',
+  });
 }
 
-function jwt(subject: string): string {
-  const claims = Buffer.from(JSON.stringify({ sub: subject })).toString('base64url');
-  return `header.${claims}.signature`;
-}
+const DEPOSIT_DTO = {
+  assetCode: 'USDC',
+  amount: 100,
+  userAccount: 'GABC123DEF456',
+  anchorDomain: 'test.anchor.org',
+};
+
+const WITHDRAWAL_DTO = {
+  assetCode: 'EURC',
+  amount: 50,
+  userAccount: 'GDEF789GHI012',
+  anchorDomain: 'test.anchor.org',
+};
+
+// ─── Tests ────────────────────────────────────────────────────────────────────
 
 describe('FiatRampsService', () => {
   let service: FiatRampsService;
-  let fetchMock: jest.Mock;
-  const resolver = StellarTomlResolver.resolve as jest.Mock;
 
-  beforeEach(() => {
-    service = new FiatRampsService();
-    process.env.FIAT_RAMP_ALLOWED_ANCHOR_DOMAINS = domain;
-    resolver.mockResolvedValue(toml);
-    fetchMock = jest.fn();
-    global.fetch = fetchMock;
+  beforeEach(async () => {
+    jest.resetAllMocks();
+
+    const module: TestingModule = await Test.createTestingModule({
+      providers: [
+        FiatRampsService,
+        { provide: Sep24TransactionRepository, useValue: mockSep24Repository },
+        { provide: AnchorClientService, useValue: mockAnchorClient },
+        { provide: AppConfigService, useValue: mockAppConfig },
+      ],
+    }).compile();
+
+    service = module.get<FiatRampsService>(FiatRampsService);
   });
 
-  afterEach(() => {
-    delete process.env.FIAT_RAMP_ALLOWED_ANCHOR_DOMAINS;
-    delete process.env.FIAT_RAMP_ANCHOR_DOMAINS;
-    jest.clearAllMocks();
-  });
+  // ─── getAvailableAnchors ──────────────────────────────────────────────────
 
-  it('discovers and normalizes SEP-24 assets, limits, fees, and country coverage', async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse({
-      deposit: {
-        USDC: {
-          enabled: true,
-          authentication_required: true,
-          min_amount: '10.0000001',
-          max_amount: '1000',
-          fee_fixed: '0.2500000',
-          fee_percent: '1.5',
-          country_codes: ['US'],
+  describe('getAvailableAnchors', () => {
+    it('discovers and filters anchors by asset and country', async () => {
+      mockAnchorClient.discoverAnchorCapabilities
+        .mockResolvedValueOnce({
+          transferServer: 'https://us.anchor.org/sep24',
+          authServer: 'https://us.anchor.org/auth',
+          supportedAssets: ['USDC', 'XLM'],
+        })
+        .mockResolvedValueOnce({
+          transferServer: 'https://eu.anchor.org/sep24',
+          authServer: 'https://eu.anchor.org/auth',
+          supportedAssets: ['EURC'],
+        });
+
+      const result = await service.getAvailableAnchors('USDC', 'US');
+
+      expect(result.status).toBe('success');
+      expect(result.data).toEqual([
+        {
+          id: 'us.anchor.org',
+          name: 'US Anchor',
+          domain: 'us.anchor.org',
+          supportedAssets: ['USDC', 'XLM'],
+          type: 'cash',
         },
-        EURC: { enabled: true, country_codes: ['DE'] },
-      },
-      withdraw: { USDC: { enabled: true, fee_fixed: '2' } },
-    }));
+      ]);
+      expect(mockAnchorClient.discoverAnchorCapabilities).toHaveBeenCalledWith('us.anchor.org');
+    });
 
-    const result = await service.getAvailableAnchors('USDC', 'US', domain);
+    it('returns an empty list for unsupported asset or country', async () => {
+      const result = await service.getAvailableAnchors('USDC', 'NG');
 
-    expect(result.data).toHaveLength(1);
-    expect(result.data[0]).toMatchObject({
-      id: domain,
-      name: 'Example Anchor',
-      type: 'sep24',
-      supportedAssets: ['USDC'],
-      capabilities: {
-        USDC: {
-          deposit: {
-            enabled: true,
-            authenticationRequired: true,
-            minAmount: '10.0000001',
-            maxAmount: '1000',
-            feeFixed: '0.2500000',
-            feePercent: '1.5',
-          },
-          withdraw: { enabled: true, feeFixed: '2' },
-        },
-      },
+      expect(result).toEqual({ status: 'success', data: [] });
+      expect(mockAnchorClient.discoverAnchorCapabilities).not.toHaveBeenCalled();
     });
   });
 
-  it('fetches and exchanges client-signed SEP-10 material before a SEP-24 deposit', async () => {
-    fetchMock
-      .mockResolvedValueOnce(jsonResponse({ deposit: { USDC: { min_amount: '0.0000001', max_amount: '25' } } }))
-      .mockResolvedValueOnce(jsonResponse({ token: jwt(account) }))
-      .mockResolvedValueOnce(jsonResponse({
-        id: 'anchor-transaction-1',
+  // ─── initiateDeposit ─────────────────────────────────────────────────────
+
+  describe('initiateDeposit', () => {
+    it('performs full SEP-24 handshake and returns interactive URL', async () => {
+      mockSuccessFlow();
+
+      const result = await service.initiateDeposit(DEPOSIT_DTO);
+
+      // Verify the three-step handshake was performed
+      expect(mockAnchorClient.discoverAnchorCapabilities).toHaveBeenCalledWith('test.anchor.org');
+      expect(mockAnchorClient.performSep10Auth).toHaveBeenCalledWith(
+        'test.anchor.org',
+        'https://test.anchor.org/auth',
+        expect.anything(), // Keypair
+        'Test SDF Network ; September 2015',
+      );
+      expect(mockAnchorClient.initiateSep24Transaction).toHaveBeenCalledWith({
+        anchorDomain: 'test.anchor.org',
+        jwt: 'fake-jwt-token',
+        transferServer: 'https://test.anchor.org/sep24',
+        type: 'deposit',
+        assetCode: 'USDC',
+        account: 'GABC123DEF456',
+        amount: '100',
+      });
+
+      // Verify repository was called to persist the transaction
+      expect(mockSep24Repository.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          anchor_transaction_id: 'anchor-tx-001',
+          anchor_domain: 'test.anchor.org',
+          type: 'deposit',
+          status: Sep24InternalStatus.Initiated,
+          asset_code: 'USDC',
+          user_account: 'GABC123DEF456',
+          interactive_url: 'https://test.anchor.org/sep24/interactive/form/abc123',
+        }),
+      );
+
+      // Verify response shape
+      expect(result).toEqual({
+        status: 'success',
+        transaction_id: 'anchor-tx-001',
+        internal_id: 'uuid-001',
         type: 'interactive_customer_info_needed',
-        url: 'https://anchor.example.com/interactive/1',
-      }));
-
-    const result = await service.initiateDeposit({
-      assetCode: 'USDC',
-      amount: '10.0000001',
-      userAccount: account,
-      anchorDomain: domain,
-      signedChallenge,
+        url: 'https://test.anchor.org/sep24/interactive/form/abc123',
+        message: 'Please complete the form',
+      });
     });
 
-    expect(result).toEqual({
-      status: 'success',
-      transaction_id: 'anchor-transaction-1',
-      type: 'interactive_customer_info_needed',
-      url: 'https://anchor.example.com/interactive/1',
+    it('throws 400 for unsupported asset', async () => {
+      mockAnchorClient.discoverAnchorCapabilities.mockResolvedValue({
+        transferServer: 'https://test.anchor.org/sep24',
+        authServer: 'https://test.anchor.org/auth',
+        supportedAssets: ['USDC', 'EURC'],
+      });
+
+      await expect(
+        service.initiateDeposit({ ...DEPOSIT_DTO, assetCode: 'XYZ' }),
+      ).rejects.toThrow(HttpException);
+
+      // Should NOT have attempted SEP-10 auth
+      expect(mockAnchorClient.performSep10Auth).not.toHaveBeenCalled();
     });
-    expect(fetchMock.mock.calls[1][1]).toMatchObject({
-      method: 'POST',
-      body: new URLSearchParams({ transaction: signedChallenge }),
+
+    it('throws 400 when anchor discovery fails (unreachable anchor)', async () => {
+      mockAnchorClient.discoverAnchorCapabilities.mockRejectedValue(
+        new AnchorDiscoveryError('test.anchor.org', 'stellar.toml HTTP 404'),
+      );
+
+      await expect(service.initiateDeposit(DEPOSIT_DTO)).rejects.toThrow(HttpException);
+
+      expect(mockAnchorClient.performSep10Auth).not.toHaveBeenCalled();
+      expect(mockAnchorClient.initiateSep24Transaction).not.toHaveBeenCalled();
     });
-    expect(fetchMock.mock.calls[2][1].headers.Authorization).toBe(`Bearer ${jwt(account)}`);
-    expect(String(fetchMock.mock.calls[2][1].body)).toContain('amount=10.0000001');
-  });
 
-  it('rejects an amount beyond the advertised maximum before authentication', async () => {
-    fetchMock.mockResolvedValueOnce(jsonResponse({ deposit: { USDC: { max_amount: '9.9999999' } } }));
+    it('throws 502 when SEP-10 authentication fails', async () => {
+      mockAnchorClient.discoverAnchorCapabilities.mockResolvedValue({
+        transferServer: 'https://test.anchor.org/sep24',
+        authServer: 'https://test.anchor.org/auth',
+        supportedAssets: ['USDC'],
+      });
 
-    await expect(service.initiateDeposit({
-      assetCode: 'USDC',
-      amount: '10.0000000',
-      userAccount: account,
-      anchorDomain: domain,
-      signedChallenge,
-    })).rejects.toThrow(BadRequestException);
+      mockAnchorClient.performSep10Auth.mockRejectedValue(
+        new Sep10AuthError('test.anchor.org', 'challenge request failed: HTTP 401'),
+      );
 
-    expect(fetchMock).toHaveBeenCalledTimes(1);
-  });
+      try {
+        await service.initiateDeposit(DEPOSIT_DTO);
+        fail('should have thrown');
+      } catch (error) {
+        expect(error).toBeInstanceOf(HttpException);
+        expect((error as HttpException).getStatus()).toBe(502);
+      }
+    });
 
-  it('normalizes SEP-12 customer status without exposing provider fields', async () => {
-    fetchMock
-      .mockResolvedValueOnce(jsonResponse({ deposit: {} }))
-      .mockResolvedValueOnce(jsonResponse({ token: jwt(account) }))
-      .mockResolvedValueOnce(jsonResponse({ id: 'customer-1', status: 'needs_more_info', private_field: 'omit' }));
+    it('throws 400 when SEP-24 initiation fails (anchor rejects request)', async () => {
+      mockAnchorClient.discoverAnchorCapabilities.mockResolvedValue({
+        transferServer: 'https://test.anchor.org/sep24',
+        authServer: 'https://test.anchor.org/auth',
+        supportedAssets: ['USDC'],
+      });
 
-    await expect(service.getKycStatus({
-      anchorDomain: domain,
-      userAccount: account,
-      signedChallenge,
-      customerId: 'customer-1',
-    })).resolves.toEqual({
-      status: 'success',
-      customerId: 'customer-1',
-      kycStatus: 'needs_info',
+      mockAnchorClient.performSep10Auth.mockResolvedValue('jwt-token');
+
+      mockAnchorClient.initiateSep24Transaction.mockRejectedValue(
+        new Sep24InitiationError('test.anchor.org', 'unsupported asset or bad request — HTTP 400', 400),
+      );
+
+      try {
+        await service.initiateDeposit(DEPOSIT_DTO);
+        fail('should have thrown');
+      } catch (error) {
+        expect(error).toBeInstanceOf(HttpException);
+        expect((error as HttpException).getStatus()).toBe(400);
+      }
+    });
+
+    it('throws 500 for unexpected internal errors', async () => {
+      mockAnchorClient.discoverAnchorCapabilities.mockRejectedValue(
+        new Error('unexpected error'),
+      );
+
+      try {
+        await service.initiateDeposit(DEPOSIT_DTO);
+        fail('should have thrown');
+      } catch (error) {
+        expect(error).toBeInstanceOf(HttpException);
+        expect((error as HttpException).getStatus()).toBe(500);
+      }
+    });
+
+    it('generates placeholder ID when anchor does not return one', async () => {
+      mockSuccessFlow();
+      mockAnchorClient.initiateSep24Transaction.mockResolvedValue({
+        type: 'interactive_customer_info_needed',
+        url: 'https://test.anchor.org/sep24/interactive/form/xyz',
+        // no id field
+      });
+      mockSep24Repository.create.mockResolvedValue({ id: 'uuid-002', anchor_transaction_id: 'dep_1234567890' });
+
+      const result = await service.initiateDeposit(DEPOSIT_DTO);
+
+      expect(result.transaction_id).toMatch(/^dep_/);
+    });
+
+    it('normalizes assetCode to uppercase', async () => {
+      mockSuccessFlow();
+
+      await service.initiateDeposit({ ...DEPOSIT_DTO, assetCode: 'usdc' });
+
+      expect(mockAnchorClient.initiateSep24Transaction).toHaveBeenCalledWith(
+        expect.objectContaining({ assetCode: 'USDC' }),
+      );
+      expect(mockSep24Repository.create).toHaveBeenCalledWith(
+        expect.objectContaining({ asset_code: 'USDC' }),
+      );
+    });
+
+    it('omits message from response when anchor does not provide one', async () => {
+      mockSuccessFlow();
+      mockAnchorClient.initiateSep24Transaction.mockResolvedValue({
+        type: 'interactive_customer_info_needed',
+        url: 'https://test.anchor.org/sep24/interactive/form/nomsg',
+        id: 'anchor-tx-002',
+        // no message
+      });
+      mockSep24Repository.create.mockResolvedValue({ id: 'uuid-003', anchor_transaction_id: 'anchor-tx-002' });
+
+      const result = await service.initiateDeposit(DEPOSIT_DTO);
+
+      expect(result).not.toHaveProperty('message');
     });
   });
 
-  it('does not accept callbacks without an authenticated protocol', async () => {
-    await expect(service.handleKycCallback({ status: 'accepted' })).rejects.toThrow(ServiceUnavailableException);
-    await expect(service.updateTransactionStatus({ status: 'completed' })).rejects.toThrow(ServiceUnavailableException);
+  // ─── initiateWithdrawal ───────────────────────────────────────────────────
+
+  describe('initiateWithdrawal', () => {
+    it('performs full SEP-24 handshake and returns interactive URL', async () => {
+      mockSuccessFlow();
+
+      const result = await service.initiateWithdrawal(WITHDRAWAL_DTO);
+
+      // Verify the three-step handshake
+      expect(mockAnchorClient.discoverAnchorCapabilities).toHaveBeenCalledWith('test.anchor.org');
+      expect(mockAnchorClient.performSep10Auth).toHaveBeenCalled();
+      expect(mockAnchorClient.initiateSep24Transaction).toHaveBeenCalledWith({
+        anchorDomain: 'test.anchor.org',
+        jwt: 'fake-jwt-token',
+        transferServer: 'https://test.anchor.org/sep24',
+        type: 'withdrawal',
+        assetCode: 'EURC',
+        account: 'GDEF789GHI012',
+        amount: '50',
+      });
+
+      expect(mockSep24Repository.create).toHaveBeenCalledWith(
+        expect.objectContaining({
+          type: 'withdrawal',
+          asset_code: 'EURC',
+          interactive_url: 'https://test.anchor.org/sep24/interactive/form/abc123',
+        }),
+      );
+
+      expect(result).toEqual({
+        status: 'success',
+        transaction_id: 'anchor-tx-001',
+        internal_id: 'uuid-001',
+        type: 'interactive_customer_info_needed',
+        url: 'https://test.anchor.org/sep24/interactive/form/abc123',
+        message: 'Please complete the form',
+      });
+    });
+
+    it('throws 400 for unsupported asset', async () => {
+      mockAnchorClient.discoverAnchorCapabilities.mockResolvedValue({
+        transferServer: 'https://test.anchor.org/sep24',
+        authServer: 'https://test.anchor.org/auth',
+        supportedAssets: ['USDC'],
+      });
+
+      await expect(
+        service.initiateWithdrawal({ ...WITHDRAWAL_DTO, assetCode: 'EURC' }),
+      ).rejects.toThrow(HttpException);
+    });
+
+    it('throws 400 when anchor discovery fails', async () => {
+      mockAnchorClient.discoverAnchorCapabilities.mockRejectedValue(
+        new AnchorDiscoveryError('test.anchor.org', 'network error'),
+      );
+
+      await expect(service.initiateWithdrawal(WITHDRAWAL_DTO)).rejects.toThrow(HttpException);
+    });
+
+    it('throws 502 when SEP-10 auth fails', async () => {
+      mockAnchorClient.discoverAnchorCapabilities.mockResolvedValue({
+        transferServer: 'https://test.anchor.org/sep24',
+        authServer: 'https://test.anchor.org/auth',
+        supportedAssets: ['EURC'],
+      });
+
+      mockAnchorClient.performSep10Auth.mockRejectedValue(
+        new Sep10AuthError('test.anchor.org', 'invalid signature'),
+      );
+
+      try {
+        await service.initiateWithdrawal(WITHDRAWAL_DTO);
+        fail('should have thrown');
+      } catch (error) {
+        expect(error).toBeInstanceOf(HttpException);
+        expect((error as HttpException).getStatus()).toBe(502);
+      }
+    });
+
+    it('throws 400 when SEP-24 initiation fails', async () => {
+      mockAnchorClient.discoverAnchorCapabilities.mockResolvedValue({
+        transferServer: 'https://test.anchor.org/sep24',
+        authServer: 'https://test.anchor.org/auth',
+        supportedAssets: ['EURC'],
+      });
+
+      mockAnchorClient.performSep10Auth.mockResolvedValue('jwt-token');
+      mockAnchorClient.initiateSep24Transaction.mockRejectedValue(
+        new Sep24InitiationError('test.anchor.org', 'anchor error'),
+      );
+
+      try {
+        await service.initiateWithdrawal(WITHDRAWAL_DTO);
+        fail('should have thrown');
+      } catch (error) {
+        expect(error).toBeInstanceOf(HttpException);
+        expect((error as HttpException).getStatus()).toBe(400);
+      }
+    });
+
+    it('generates placeholder ID when anchor does not return one', async () => {
+      mockSuccessFlow();
+      mockAnchorClient.initiateSep24Transaction.mockResolvedValue({
+        type: 'interactive_customer_info_needed',
+        url: 'https://test.anchor.org/sep24/interactive/form/abc123',
+      });
+      mockSep24Repository.create.mockResolvedValue({ id: 'uuid-004', anchor_transaction_id: 'wth_1234567890' });
+
+      const result = await service.initiateWithdrawal(WITHDRAWAL_DTO);
+
+      expect(result.transaction_id).toMatch(/^wth_/);
+    });
   });
 
-  it('rejects unconfigured anchor domains before discovery', async () => {
-    await expect(service.getAvailableAnchors(undefined, undefined, 'other.example.com'))
-      .rejects.toThrow(BadRequestException);
-    expect(resolver).not.toHaveBeenCalled();
+  // ─── handleKycCallback ───────────────────────────────────────────────────
+
+  describe('handleKycCallback', () => {
+    it('returns acknowledged for KYC callback data', async () => {
+      const result = await service.handleKycCallback({ status: 'approved' });
+      expect(result).toEqual({ status: 'acknowledged' });
+    });
+  });
+
+  // ─── updateTransactionStatus ─────────────────────────────────────────────
+
+  describe('updateTransactionStatus', () => {
+    it('returns acknowledged for status update data', async () => {
+      mockSep24Repository.findByAnchorTransactionId.mockResolvedValue(null);
+
+      const result = await service.updateTransactionStatus({ id: 'tx-1', status: 'completed' });
+      expect(result).toEqual({ status: 'acknowledged' });
+    });
+
+    it('updates existing transaction record when anchor ID matches', async () => {
+      const existingRecord = {
+        id: 'uuid-existing',
+        anchor_transaction_id: 'anchor-tx-999',
+        stellar_tx_hash: null,
+      };
+
+      mockSep24Repository.findByAnchorTransactionId.mockResolvedValue(existingRecord);
+      mockSep24Repository.updateStatus.mockResolvedValue(undefined);
+
+      await service.updateTransactionStatus({
+        id: 'anchor-tx-999',
+        status: 'completed',
+        stellar_transaction_id: 'stellar-hash-123',
+      });
+
+      expect(mockSep24Repository.updateStatus).toHaveBeenCalledWith(
+        'uuid-existing',
+        'completed',
+        'completed',
+        'stellar-hash-123',
+      );
+    });
   });
 });

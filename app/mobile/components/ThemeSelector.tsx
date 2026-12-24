@@ -16,6 +16,11 @@ import {
     useColorScheme,
 } from "react-native";
 
+// Minimum interactive target size (project accessibility standard).
+export const MIN_TOUCH_TARGET = 44;
+// Consistent spacing between interactive targets in dense settings rows.
+export const TOUCH_TARGET_GAP = 12;
+
 import { useTranslation } from "react-i18next";
 import { useTheme } from "../../src/theme/ThemeContext";
 import {
@@ -73,7 +78,7 @@ export function ThemeSelector() {
         { backgroundColor: theme.surface, borderColor: theme.border },
       ]}
     >
-      <Text style={[styles.heading, { color: theme.textPrimary }]}>
+      <Text style={[styles.heading, { color: theme.textPrimary }]} accessibilityRole="header">
         {t("appearance")}
       </Text>
       <Text style={[styles.subheading, { color: theme.textSecondary }]}>
@@ -96,8 +101,10 @@ export function ThemeSelector() {
                 },
                 isActive && { borderColor: theme.primary, borderWidth: 2 },
               ]}
-              accessibilityLabel={`Select ${opt.label} theme`}
-              accessibilityRole="button"
+              accessibilityLabel={`Appearance mode: ${opt.label}. ${opt.description}. ${isActive ? 'Currently selected.' : 'Not selected.'}.`}
+              accessibilityRole="radio"
+              accessibilityState={{ selected: isActive }}
+              accessibilityHint={`Double-tap to set appearance to ${opt.label} mode`}
             >
               <MiniSwatch colors={opt.preview.swatchPreview} />
               <Text
@@ -106,6 +113,8 @@ export function ThemeSelector() {
                   { color: theme.textPrimary },
                   isActive && { fontWeight: "800" },
                 ]}
+                accessibilityElementsHidden={true}
+                importantForAccessibility="no"
               >
                 {opt.mode === "light"
                   ? `☀️ ${opt.label}`
@@ -116,6 +125,8 @@ export function ThemeSelector() {
               <Text
                 style={[styles.modeDesc, { color: theme.textMuted }]}
                 numberOfLines={1}
+                accessibilityElementsHidden={true}
+                importantForAccessibility="no"
               >
                 {opt.description}
               </Text>
@@ -125,6 +136,8 @@ export function ThemeSelector() {
                     styles.activeIndicator,
                     { backgroundColor: theme.primary },
                   ]}
+                  accessibilityElementsHidden={true}
+                  importantForAccessibility="no"
                 />
               )}
             </Pressable>
@@ -133,7 +146,7 @@ export function ThemeSelector() {
       </View>
 
       {/* ── Brand themes ───────────────────────────────────────────── */}
-      <Text style={[styles.sectionTitle, { color: theme.textPrimary }]}>
+      <Text style={[styles.sectionTitle, { color: theme.textPrimary }]} accessibilityRole="header">
         {t("brandThemes", "Brand Themes")}
       </Text>
 
@@ -152,11 +165,13 @@ export function ThemeSelector() {
                 },
                 isActive && { borderColor: brandTheme.primary, borderWidth: 2 },
               ]}
-              accessibilityLabel={`Select ${brandTheme.name} brand theme`}
-              accessibilityRole="button"
+              accessibilityLabel={`Brand theme: ${brandTheme.name}. ${isActive ? 'Currently selected brand theme.' : 'Tap to select this brand theme.'}`}
+              accessibilityRole="radio"
+              accessibilityState={{ selected: isActive }}
+              accessibilityHint={`Double-tap to activate the ${brandTheme.name} branded appearance`}
             >
               {/* Swatch preview */}
-              <View style={styles.swatchRow}>
+              <View style={styles.swatchRow} accessibilityElementsHidden={true} importantForAccessibility="no">
                 {brandTheme.swatchPreview.map((color: string, i: number) => (
                   <View
                     key={i}
@@ -174,6 +189,8 @@ export function ThemeSelector() {
                   { color: theme.textPrimary },
                   isActive && { color: brandTheme.primary, fontWeight: "800" },
                 ]}
+                accessibilityElementsHidden={true}
+                importantForAccessibility="no"
               >
                 {brandTheme.name}
               </Text>
@@ -183,6 +200,8 @@ export function ThemeSelector() {
                     styles.activeIndicator,
                     { backgroundColor: brandTheme.primary },
                   ]}
+                  accessibilityElementsHidden={true}
+                  importantForAccessibility="no"
                 />
               )}
             </Pressable>
@@ -228,15 +247,20 @@ const styles = StyleSheet.create({
   },
   modesRow: {
     flexDirection: "row",
-    gap: 10,
+    flexWrap: "wrap",
+    gap: TOUCH_TARGET_GAP,
     marginBottom: 24,
   },
   modeCard: {
-    flex: 1,
+    flexGrow: 1,
+    flexBasis: 0,
+    minWidth: MIN_TOUCH_TARGET,
+    minHeight: MIN_TOUCH_TARGET,
     borderRadius: 14,
     padding: 14,
     borderWidth: 1,
     alignItems: "center",
+    justifyContent: "center",
     gap: 6,
     position: "relative",
     overflow: "hidden",
@@ -256,14 +280,19 @@ const styles = StyleSheet.create({
   },
   brandsRow: {
     flexDirection: "row",
-    gap: 12,
+    flexWrap: "wrap",
+    gap: TOUCH_TARGET_GAP,
   },
   brandCard: {
-    flex: 1,
+    flexGrow: 1,
+    flexBasis: 0,
+    minWidth: MIN_TOUCH_TARGET,
+    minHeight: MIN_TOUCH_TARGET,
     borderRadius: 14,
     padding: 14,
     borderWidth: 1,
     alignItems: "center",
+    justifyContent: "center",
     gap: 10,
     position: "relative",
     overflow: "hidden",

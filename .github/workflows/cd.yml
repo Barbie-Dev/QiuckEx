@@ -4,9 +4,13 @@ on:
   push:
     branches: [ main ]
 
+# No workflow-wide token scopes: every job declares its exact needs below.
+permissions: {}
+
 jobs:
   build-and-push-image:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -41,9 +45,16 @@ jobs:
           exit-code: '1'
           ignore-unfixed: true
 
+      - name: Summarize failure
+        if: failure()
+        run: |
+          echo "### :x: Build-and-push-image job failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "See the failed step above (build, push, or Trivy scan) for details." >> "$GITHUB_STEP_SUMMARY"
+
   rc-validate:
     name: Release candidate validation
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -53,6 +64,7 @@ jobs:
       - name: Install pnpm
         uses: pnpm/action-setup@v4
         with:
+          version: 10.33.0
           run_install: false
 
       - name: Set up Node.js
@@ -75,9 +87,16 @@ jobs:
           RC_BASE_REF: origin/main
         run: ./scripts/rc-validate.sh --quick
 
+      - name: Summarize failure
+        if: failure()
+        run: |
+          echo "### :x: Release candidate validation failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "See https://github.com/${{ github.repository }}/blob/main/docs/DEPLOYMENT-RUNBOOK.md" >> "$GITHUB_STEP_SUMMARY"
+
   migration-smoke-test:
     name: Migration Smoke Test
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout Code
         uses: actions/checkout@v4
@@ -106,8 +125,15 @@ jobs:
           node app/backend/scripts/verify-migrations.js
           node --test scripts/rollback-migration.test.js
 
+      - name: Summarize failure
+        if: failure()
+        run: |
+          echo "### :x: Migration smoke test failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "See https://github.com/${{ github.repository }}/blob/main/docs/MIGRATION-RUNBOOK.md" >> "$GITHUB_STEP_SUMMARY"
+
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: [build-and-push-image, rc-validate, migration-smoke-test]
     steps:
       - name: Checkout Code
@@ -125,6 +151,8 @@ jobs:
 
       - name: Install pnpm
         uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -133,7 +161,7 @@ jobs:
           cache: 'pnpm'
 
       - name: Install Dependencies
-        run: pnpm install --no-frozen-lockfile
+        run: pnpm install --frozen-lockfile
 
       - name: Validate blue-green deployment configuration
         env:
@@ -271,4 +299,11 @@ jobs:
           SENTRY_PROJECT: ${{ secrets.SENTRY_PROJECT }}
           SENTRY_RELEASE: ${{ github.sha }}
         run: pnpm --filter @quickex/backend sentry:sourcemaps
+
+      - name: Summarize failure
+        if: failure()
+        run: |
+          echo "### :x: Production release failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "Check whether traffic was rolled back to the previous slot above." >> "$GITHUB_STEP_SUMMARY"
+          echo "See https://github.com/${{ github.repository }}/blob/main/docs/DEPLOYMENT-RUNBOOK.md" >> "$GITHUB_STEP_SUMMARY"
 

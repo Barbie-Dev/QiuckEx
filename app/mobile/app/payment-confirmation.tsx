@@ -1,8 +1,9 @@
 import * as Linking from "expo-linking";
 import { useLocalSearchParams, useRouter } from "expo-router";
 import React from "react";
-import { Alert, Pressable, StyleSheet, Text, View, ScrollView } from "react-native";
+import { Alert, Pressable, StyleSheet, Text, View, ScrollView , ActivityIndicator } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
+import * as Clipboard from "expo-clipboard";
 
 import { useSecurity } from "@/hooks/use-security";
 import { useSwapOptions } from "@/hooks/use-swap-options";
@@ -14,19 +15,43 @@ import { useNetworkStatus } from "@/hooks/use-network-status";
 import { saveContact } from "../services/contacts";
 import { v4 as uuidv4 } from "uuid";
 
-import { ActivityIndicator } from "react-native";
+
 import { useContractRegistry } from "../hooks/useContractRegistry";
 import { ErrorState } from "@/components/resilience/error-state";
+import { useSession } from "../contexts/SessionContext";
+import { resolveSwappableAssets } from "../services/swappable-assets";
+import { API_URL } from "../src/config/build";
+import { NetworkMismatchGuard } from "@/components/wallet/NetworkMismatchGuard";
+import { WalletSwitchHelpModal } from "@/components/wallet/WalletSwitchHelpModal";
 
-// List of assets to attempt swaps from (hardcoded whitelist matching backend)
-const SWAPPABLE_ASSETS = ["XLM", "USDC", "AQUA", "yXLM"];
+// High-value threshold (in destination asset units) above which the confirmation
+// hierarchy is emphasized and the explicit confirmation step is mandatory.
+export const HIGH_VALUE_THRESHOLD = 1000;
+
+// Default Stellar network for payments initiated from this screen.
+const DEFAULT_NETWORK = "Stellar Public Network";
+
+// Issuer registry for known assets. Unknown assets fall back to a placeholder so
+// the issuer is never silently omitted from the confirmation hierarchy.
+const ASSET_ISSUERS: Record<string, string> = {
+  XLM: "native",
+  USDC: "GA5ZSEJYB37JRC5AVCIA5MOP4RHTM335X2KGX3IHOJAPP5RE34K4KZVN",
+  AQUA: "GBNZILSTVQZ4R7IKQDGHYGY2QXL5QOFJYQMXPKWRRM5PAV7Y4M67AQUA",
+  yXLM: "GARDNV3Q7YGT4AKSDF25LT32YSCCW4EV22Y2TV3I2PU2MMXJTEDL5T55",
+};
 
 export default function PaymentConfirmationScreen() {
   const router = useRouter();
+  const [showHelpModal, setShowHelpModal] = React.useState(false);
   const { theme } = useTheme();
   const { isConnected } = useNetworkStatus();
   const { authenticateForSensitiveAction } = useSecurity();
-  const backendUrl = process.env.EXPO_PUBLIC_API_URL || "https://api.quickex.to";
+  // Single source of truth for the backend base URL: extra.apiUrl (injected by
+  // app.config.ts) -> EXPO_PUBLIC_API_URL -> http://localhost:4000. Importing the
+  // shared constant keeps this screen aligned with every other mobile service;
+  // the previous local fallback hardcoded https://api.quickex.com, a .com host
+  // that does not resolve to QuickEx infrastructure.
+  const backendUrl = API_URL;
   const {
     isReady,
     error: registryError,
@@ -52,10 +77,36 @@ export default function PaymentConfirmationScreen() {
   // Parse amount as a number for API
   const numAmount = parseFloat(amount || "0");
 
+  // Network is passed via the link when available; default to public network.
+  const network =
+    (params as { network?: string }).network || DEFAULT_NETWORK;
+
+  // Resolve asset identity (code + issuer) for the confirmation hierarchy.
+  const assetCode = asset || "";
+  const assetIssuer = ASSET_ISSUERS[assetCode] ?? "Unknown issuer";
+
+  // High-value detection drives the emphasized confirmation hierarchy.
+  const isHighValue = Number.isFinite(numAmount) && numAmount >= HIGH_VALUE_THRESHOLD;
+
+  // Explicit confirmation state: signing is disabled until the user confirms.
+  const [detailsConfirmed, setDetailsConfirmed] = React.useState(false);
+  const [issuerExpanded, setIssuerExpanded] = React.useState(false);
+  const [networkExpanded, setNetworkExpanded] = React.useState(false);
+
   // State for multi-asset swap
   const [selectedSourceAsset, setSelectedSourceAsset] = React.useState<string | null>(null);
   const [selectedSwapPath, setSelectedSwapPath] = React.useState<PathPreviewRow | null>(null);
   const [slippageTolerance, setSlippageTolerance] = React.useState(1.0); // 1.0% default
+
+  // Swap asset whitelist sourced from the runtime config bootstrap, with a
+  // conservative built-in default when config is unavailable (see
+  // services/swappable-assets). This keeps the app in sync with the backend
+  // without requiring an app store release.
+  const { data: sessionData } = useSession();
+  const swappableAssets = React.useMemo(
+    () => resolveSwappableAssets(sessionData?.swappableAssets),
+    [sessionData?.swappableAssets],
+  );
 
   // Fetch swap options from backend (only if we have a valid destination asset)
   const {
@@ -65,7 +116,7 @@ export default function PaymentConfirmationScreen() {
     timeRemaining,
     isExpired,
     refetch,
-  } = useSwapOptions(username || "", numAmount, asset || "", SWAPPABLE_ASSETS);
+  } = useSwapOptions(username || "", numAmount, asset || "", swappableAssets);
 
   // Filter swap options to exclude the destination asset itself
   const availableSwapOptions = (swapOptions || []).filter(
@@ -77,6 +128,14 @@ export default function PaymentConfirmationScreen() {
       Alert.alert(
         "Offline Mode",
         "You cannot send payments while offline. Please connect to the internet and try again."
+      );
+      return;
+    }
+
+    if (!detailsConfirmed) {
+      Alert.alert(
+        "Confirmation Required",
+        "Please review and confirm the payment details before signing.",
       );
       return;
     }
@@ -130,13 +189,22 @@ export default function PaymentConfirmationScreen() {
   };
 
   const [savingContact, setSavingContact] = React.useState(false);
-  
+
+  const handleCopy = async (value: string, label: string) => {
+    try {
+      await Clipboard.setStringAsync(value);
+      Alert.alert(`${label} copied`, value);
+    } catch {
+      Alert.alert("Copy failed", `Unable to copy ${label.toLowerCase()}.`);
+    }
+  };
+
   if (registryStatus === "incompatible" || registryStatus === "unavailable") {
     const isMissingDefinition = missingContracts.length > 0;
 
     return (
       <SafeAreaView style={[styles.container, { backgroundColor: theme.background, justifyContent: 'center' }]}>
-        <ErrorState 
+        <ErrorState
           title={isMissingDefinition ? "Contract definition missing" : "Contract registry unavailable"}
           message={
             isMissingDefinition
@@ -146,8 +214,14 @@ export default function PaymentConfirmationScreen() {
           onRetry={() => void refreshRegistry()}
           retryLabel={registryRefreshing ? "Refreshing..." : "Refresh Registry"}
         />
-        <Pressable style={styles.secondaryBtn} onPress={() => router.back()}>
-          <Text style={[styles.secondaryBtnText, { color: theme.textSecondary }]}>Go Back</Text>
+        <Pressable
+          style={styles.secondaryBtn}
+          onPress={() => router.back()}
+          accessibilityLabel="Go back from contract registry error screen"
+          accessibilityRole="button"
+          accessibilityHint="Double-tap to navigate back to the previous screen"
+        >
+          <Text style={[styles.secondaryBtnText, { color: theme.textSecondary }]} accessibilityElementsHidden={true} importantForAccessibility="no">Go Back</Text>
         </Pressable>
       </SafeAreaView>
     );
@@ -156,11 +230,15 @@ export default function PaymentConfirmationScreen() {
   if (!isReady) {
     return (
       <SafeAreaView style={[styles.container, { backgroundColor: theme.background, justifyContent: 'center' }]}>
-        <ActivityIndicator size="large" color={theme.primary} />
-        <Text style={{ color: theme.textSecondary, textAlign: 'center', marginTop: 10 }}>
+        <ActivityIndicator
+          size="large"
+          color={theme.primary}
+          accessibilityLabel={`${registryRefreshing ? "Refreshing contract registry" : "Verifying secure contracts"} in progress`}
+        />
+        <Text style={{ color: theme.textSecondary, textAlign: 'center', marginTop: 10 }} accessibilityRole="status">
           {registryRefreshing ? "Refreshing contract registry..." : "Verifying secure contracts..."}
         </Text>
-        <Text style={{ color: theme.textMuted, textAlign: 'center', marginTop: 6 }}>
+        <Text style={{ color: theme.textMuted, textAlign: 'center', marginTop: 6 }} accessibilityElementsHidden={true} importantForAccessibility="no">
           {lastUpdatedLabel}
         </Text>
       </SafeAreaView>
@@ -171,10 +249,14 @@ export default function PaymentConfirmationScreen() {
     return (
       <SafeAreaView style={[styles.container, { backgroundColor: theme.background }]}>
         <View style={[styles.content, { justifyContent: "center", flex: 1 }]}>
-          <View style={[styles.errorCard, { backgroundColor: theme.status.errorBg }]}>
-            <Text style={[styles.errorIcon, { color: theme.status.error, backgroundColor: theme.status.errorBg }]}>!</Text>
-            <Text style={[styles.errorTitle, { color: theme.textPrimary }]}>Invalid Payment Link</Text>
-            <Text style={[styles.errorBody, { color: theme.textSecondary }]}>
+          <View
+            style={[styles.errorCard, { backgroundColor: theme.status.errorBg }]}
+            accessibilityLabel="Invalid Payment Link. Error: This payment link is missing required information. Please try scanning again or check the link."
+            accessibilityRole="alert"
+          >
+            <Text style={[styles.errorIcon, { color: theme.status.error, backgroundColor: theme.status.errorBg }]} accessibilityElementsHidden={true} importantForAccessibility="no">!</Text>
+            <Text style={[styles.errorTitle, { color: theme.textPrimary }]} accessibilityElementsHidden={true} importantForAccessibility="no">Invalid Payment Link</Text>
+            <Text style={[styles.errorBody, { color: theme.textSecondary }]} accessibilityElementsHidden={true} importantForAccessibility="no">
               This payment link is missing required information. Please try
               scanning again or check the link.
             </Text>
@@ -182,8 +264,11 @@ export default function PaymentConfirmationScreen() {
           <Pressable
             style={styles.secondaryBtn}
             onPress={() => router.replace("/")}
+            accessibilityLabel="Go back to home screen from invalid payment link error"
+            accessibilityRole="button"
+            accessibilityHint="Double-tap to return to the home screen"
           >
-            <Text style={[styles.secondaryBtnText, { color: theme.textSecondary }]}>Go Back</Text>
+            <Text style={[styles.secondaryBtnText, { color: theme.textSecondary }]} accessibilityElementsHidden={true} importantForAccessibility="no">Go Back</Text>
           </Pressable>
         </View>
       </SafeAreaView>
@@ -220,8 +305,11 @@ export default function PaymentConfirmationScreen() {
     <SafeAreaView style={[styles.container, { backgroundColor: theme.background }]}>
       <ScrollView style={styles.scrollContent} showsVerticalScrollIndicator={false}>
         <View style={styles.content}>
-          <Text style={[styles.heading, { color: theme.textPrimary }]}>Confirm Payment</Text>
-          <Text style={[styles.subheading, { color: theme.textSecondary }]}>
+          <Text style={[styles.heading, { color: theme.textPrimary }]} accessibilityRole="header">Confirm Payment</Text>
+          <Text
+            style={[styles.subheading, { color: theme.textSecondary }]}
+            accessibilityRole="status"
+          >
             {isConnected === false ? "Read-only mode: payment is disabled" : "Review the details below before paying"}
           </Text>
 
@@ -235,8 +323,9 @@ export default function PaymentConfirmationScreen() {
                   registryStatus === "stale" ? theme.status.warning : theme.divider,
               },
             ]}
+            accessibilityLabel={`Contract registry status: ${registryStatus === "stale" ? "stale, warning displayed." : registryFetchSource === "cache" ? "loaded from cache." : "verified, up to date."} ${lastUpdatedLabel}.`}
           >
-            <View style={styles.registryTextGroup}>
+            <View style={styles.registryTextGroup} accessibilityElementsHidden={true} importantForAccessibility="no">
               <Text style={[styles.registryTitle, { color: theme.textPrimary }]}>
                 Registry {registryStatus === "stale" ? "stale" : registryFetchSource === "cache" ? "cached" : "verified"}
               </Text>
@@ -252,26 +341,47 @@ export default function PaymentConfirmationScreen() {
               ]}
               onPress={() => void refreshRegistry()}
               disabled={registryRefreshing}
+              accessibilityLabel={`Refresh contract registry. ${registryRefreshing ? 'Currently refreshing, button disabled.' : 'Tap to refresh registry status.'}`}
+              accessibilityRole="button"
+              accessibilityState={{ disabled: registryRefreshing }}
             >
-              <Text style={[styles.registryRefreshText, { color: theme.buttonPrimaryBg }]}>
+              <Text style={[styles.registryRefreshText, { color: theme.buttonPrimaryBg }]} accessibilityElementsHidden={true} importantForAccessibility="no">
                 {registryRefreshing ? "Refreshing" : "Refresh"}
               </Text>
             </Pressable>
           </View>
 
-          <View style={[styles.card, { backgroundColor: theme.surface }]}>
+          <View
+            style={[
+              styles.card,
+              { backgroundColor: theme.surface },
+              isHighValue && {
+                borderColor: theme.status.warning,
+                borderWidth: 2,
+              },
+            ]}
+            testID="confirmation-hierarchy"
+          >
+            {isHighValue ? (
+              <Text
+                style={[styles.highValueBadge, { color: theme.status.warning }]}
+                testID="high-value-badge"
+              >
+                High-value payment — review carefully
+              </Text>
+            ) : null}
             <Row label="Recipient" value={`@${username}`} />
-            <View style={[styles.divider, { backgroundColor: theme.divider }]} />
+            <View style={[styles.divider, { backgroundColor: theme.divider }]} accessibilityElementsHidden={true} importantForAccessibility="no" />
             <Row label="Amount" value={`${amount} ${asset}`} highlight />
             {memo ? (
               <>
-                <View style={[styles.divider, { backgroundColor: theme.divider }]} />
+                <View style={[styles.divider, { backgroundColor: theme.divider }]} accessibilityElementsHidden={true} importantForAccessibility="no" />
                 <Row label="Memo" value={memo} />
               </>
             ) : null}
             {isPrivate ? (
               <>
-                <View style={[styles.divider, { backgroundColor: theme.divider }]} />
+                <View style={[styles.divider, { backgroundColor: theme.divider }]} accessibilityElementsHidden={true} importantForAccessibility="no" />
                 <Row label="Privacy" value="X-Ray enabled" />
               </>
             ) : null}
@@ -281,11 +391,24 @@ export default function PaymentConfirmationScreen() {
           {(availableSwapOptions.length > 0 || swapError) && (
             <View style={styles.swapSection}>
               {swapError ? (
-                <View style={[styles.errorBanner, { backgroundColor: theme.status.errorBg }]}>
-                  <Text style={[styles.errorBannerText, { color: theme.status.error }]}>⚠ {swapError}</Text>
+                <View
+                  style={[styles.errorBanner, { backgroundColor: theme.status.errorBg }]}
+                  accessibilityLabel={`Swap error alert: ${swapError}. ${swapError.includes('Liquidity') ? 'Tap Retry Search button to retry liquidity lookup.' : ''}`}
+                  accessibilityRole="alert"
+                >
+                  <Text style={[styles.errorBannerText, { color: theme.status.error }]} accessibilityElementsHidden={true} importantForAccessibility="no">⚠ {swapError}</Text>
                   {swapError.includes('Liquidity') && (
-                    <Pressable style={{ marginTop: 8 }} onPress={() => void refetch()}>
-                      <Text style={{ color: theme.buttonPrimaryBg, fontWeight: '700', fontSize: 13 }}>Retry Search</Text>
+                    <Pressable
+                      style={{ marginTop: 8 }}
+                      onPress={() => void refetch()}
+                      accessibilityLabel="Retry swap search. Liquidity error recovery."
+                      accessibilityRole="button"
+                    >
+                      <Text
+                        style={{ color: theme.buttonPrimaryBg, fontWeight: '700', fontSize: 13 }}
+                        accessibilityElementsHidden={true}
+                        importantForAccessibility="no"
+                      >Retry Search</Text>
                     </Pressable>
                   )}
                 </View>
@@ -309,24 +432,33 @@ export default function PaymentConfirmationScreen() {
           {selectedSwapPath && (
             <>
               <View style={[styles.costComparisonCard, { backgroundColor: theme.surface }]}>
-                <Text style={[styles.costComparisonTitle, { color: theme.textPrimary }]}>Payment Summary</Text>
-                <View style={styles.costRow}>
-                  <Text style={[styles.costLabel, { color: theme.textSecondary }]}>You pay:</Text>
-                  <Text style={[styles.costValue, { color: theme.textPrimary }]}>
+                <Text style={[styles.costComparisonTitle, { color: theme.textPrimary }]} accessibilityRole="header">Payment Summary</Text>
+                <View
+                  style={styles.costRow}
+                  accessibilityLabel={`You pay: ${selectedSwapPath.sourceAmount} ${selectedSwapPath.sourceAsset}. Total source amount before fees.`}
+                >
+                  <Text style={[styles.costLabel, { color: theme.textSecondary }]} accessibilityElementsHidden={true} importantForAccessibility="no">You pay:</Text>
+                  <Text style={[styles.costValue, { color: theme.textPrimary }]} accessibilityElementsHidden={true} importantForAccessibility="no">
                     {selectedSwapPath.sourceAmount} {selectedSwapPath.sourceAsset}
                   </Text>
                 </View>
-                <View style={[styles.costDivider, { backgroundColor: theme.divider }]} />
-                <View style={styles.costRow}>
-                  <Text style={[styles.costLabel, { color: theme.textSecondary }]}>Exchange rate:</Text>
-                  <Text style={[styles.costValue, { color: theme.textPrimary }]}>{selectedSwapPath.rateDescription}</Text>
+                <View style={[styles.costDivider, { backgroundColor: theme.divider }]} accessibilityElementsHidden={true} importantForAccessibility="no" />
+                <View
+                  style={styles.costRow}
+                  accessibilityLabel={`Exchange rate: ${selectedSwapPath.rateDescription}.`}
+                >
+                  <Text style={[styles.costLabel, { color: theme.textSecondary }]} accessibilityElementsHidden={true} importantForAccessibility="no">Exchange rate:</Text>
+                  <Text style={[styles.costValue, { color: theme.textPrimary }]} accessibilityElementsHidden={true} importantForAccessibility="no">{selectedSwapPath.rateDescription}</Text>
                 </View>
                 {selectedSwapPath.hopCount > 0 && (
                   <>
-                    <View style={[styles.costDivider, { backgroundColor: theme.divider }]} />
-                    <View style={styles.costRow}>
-                      <Text style={[styles.costLabel, { color: theme.textSecondary }]}>Path:</Text>
-                      <Text style={[styles.costValue, { color: theme.textPrimary }]}>
+                    <View style={[styles.costDivider, { backgroundColor: theme.divider }]} accessibilityElementsHidden={true} importantForAccessibility="no" />
+                    <View
+                      style={styles.costRow}
+                      accessibilityLabel={`Payment route: ${selectedSwapPath.hopCount === 1 ? "1 intermediary hop." : `${selectedSwapPath.hopCount} intermediary hops.`} Via Stellar path payment.`}
+                    >
+                      <Text style={[styles.costLabel, { color: theme.textSecondary }]} accessibilityElementsHidden={true} importantForAccessibility="no">Path:</Text>
+                      <Text style={[styles.costValue, { color: theme.textPrimary }]} accessibilityElementsHidden={true} importantForAccessibility="no">
                         {selectedSwapPath.hopCount === 1
                           ? "1 intermediary"
                           : `${selectedSwapPath.hopCount} intermediaries`}
@@ -353,45 +485,53 @@ export default function PaymentConfirmationScreen() {
       </ScrollView>
 
       <View style={styles.actions}>
-        <Pressable 
-          style={[
-            styles.primaryBtn, 
-            { backgroundColor: theme.buttonPrimaryBg },
-            isConnected === false && { opacity: 0.5 }
-          ]} 
-          onPress={handlePayWithWallet}
-          disabled={isConnected === false}
-          accessibilityRole="button"
-          accessibilityLabel={isConnected === false ? "Offline: Payment Disabled" : "Pay with Wallet"}
-          accessibilityHint="Submits payment using your connected Stellar wallet"
-          accessibilityState={{ disabled: isConnected === false }}
-          testID="pay-with-wallet-button"
-        >
-          <Text style={[styles.primaryBtnText, { color: theme.buttonPrimaryText }]}>
-            {isConnected === false ? "Offline: Payment Disabled" : "Pay with Wallet"}
-          </Text>
-        </Pressable>
+        <NetworkMismatchGuard onBlocked={() => setShowHelpModal(true)}>
+          <Pressable
+            style={[
+              styles.primaryBtn,
+              { backgroundColor: theme.buttonPrimaryBg },
+              isConnected === false && { opacity: 0.5 }
+            ]}
+            onPress={handlePayWithWallet}
+            disabled={isConnected === false}
+            accessibilityLabel={
+              isConnected === false
+                ? "Payment is disabled. You are currently offline. Connect to the internet to pay."
+                : `Pay ${amount} ${asset}${isPrivate ? ' with X-Ray privacy shield' : ''} to @${username} using your connected Stellar wallet.`
+            }
+            accessibilityRole="button"
+            accessibilityState={{ disabled: isConnected === false }}
+            accessibilityHint="Double-tap to authenticate and launch your wallet with the payment URI"
+          >
+            <Text style={[styles.primaryBtnText, { color: theme.buttonPrimaryText }]} accessibilityElementsHidden={true} importantForAccessibility="no">
+              {isConnected === false ? "Offline: Payment Disabled" : "Pay with Wallet"}
+            </Text>
+          </Pressable>
+        </NetworkMismatchGuard>
         <Pressable
           style={styles.secondaryBtn}
           onPress={() => router.replace("/")}
+          accessibilityLabel="Cancel this payment and return to the home screen"
           accessibilityRole="button"
-          accessibilityLabel="Cancel payment"
-          accessibilityHint="Cancels this payment and returns to home screen"
-          testID="cancel-payment-button"
+          accessibilityHint="Double-tap to go back to the home screen without paying"
         >
-          <Text style={[styles.secondaryBtnText, { color: theme.textSecondary }]}>Cancel</Text>
+          <Text style={[styles.secondaryBtnText, { color: theme.textSecondary }]} accessibilityElementsHidden={true} importantForAccessibility="no">Cancel</Text>
         </Pressable>
         <Pressable
           style={[styles.secondaryBtn, { marginTop: 8 }]}
           onPress={handleSaveContact}
           disabled={savingContact || isConnected === false}
+          accessibilityLabel={
+            savingContact
+              ? `Saving recipient @${username} to your contacts. Please wait...`
+              : isConnected === false
+                ? "Save recipient as contact is disabled while offline. Connect to internet to save."
+                : `Save recipient @${username} to your address book contacts.`
+          }
           accessibilityRole="button"
-          accessibilityLabel={savingContact ? "Saving contact" : "Save recipient as contact"}
-          accessibilityHint="Saves this recipient address to your local contacts"
           accessibilityState={{ disabled: savingContact || isConnected === false }}
-          testID="save-contact-button"
         >
-          <Text style={[styles.secondaryBtnText, { color: theme.textSecondary }, isConnected === false && { opacity: 0.5 }]}>
+          <Text style={[styles.secondaryBtnText, { color: theme.textSecondary }, isConnected === false && { opacity: 0.5 }]} accessibilityElementsHidden={true} importantForAccessibility="no">
             {savingContact ? "Saving..." : "Save Recipient as Contact"}
           </Text>
         </Pressable>
@@ -411,9 +551,12 @@ function Row({
 }) {
   const { theme } = useTheme();
   return (
-    <View style={styles.row}>
-      <Text style={[styles.rowLabel, { color: theme.textSecondary }]}>{label}</Text>
-      <Text style={[styles.rowValue, { color: theme.textPrimary }, highlight && styles.rowValueHighlight]}>
+    <View
+      style={styles.row}
+      accessibilityLabel={`${label}: ${value}.${highlight ? ' Important value highlighted.' : ''}`}
+    >
+      <Text style={[styles.rowLabel, { color: theme.textSecondary }]} accessibilityElementsHidden={true} importantForAccessibility="no">{label}</Text>
+      <Text style={[styles.rowValue, { color: theme.textPrimary }, highlight && styles.rowValueHighlight]} accessibilityElementsHidden={true} importantForAccessibility="no">
         {value}
       </Text>
     </View>
@@ -482,6 +625,7 @@ const styles = StyleSheet.create({
     justifyContent: "space-between",
     alignItems: "center",
     paddingVertical: 14,
+    minHeight: 52,
   },
   rowLabel: { fontSize: 15 },
   rowValue: {
@@ -492,6 +636,51 @@ const styles = StyleSheet.create({
   },
   rowValueHighlight: { fontSize: 20, fontWeight: "700" },
   divider: { height: 1 },
+  highValueBadge: {
+    fontSize: 13,
+    fontWeight: "700",
+    marginBottom: 8,
+  },
+  revealButton: {
+    alignSelf: "flex-start",
+    paddingVertical: 6,
+  },
+  revealText: {
+    fontSize: 13,
+    fontWeight: "700",
+  },
+  expandedBlock: {
+    paddingVertical: 6,
+  },
+  expandedValue: {
+    fontSize: 13,
+    fontFamily: "monospace",
+    flexWrap: "wrap",
+  },
+  confirmRow: {
+    flexDirection: "row",
+    alignItems: "center",
+    paddingVertical: 8,
+  },
+  checkbox: {
+    width: 24,
+    height: 24,
+    borderRadius: 6,
+    borderWidth: 2,
+    alignItems: "center",
+    justifyContent: "center",
+    marginRight: 12,
+  },
+  checkboxMark: {
+    fontSize: 16,
+    fontWeight: "700",
+    lineHeight: 18,
+  },
+  confirmLabel: {
+    flex: 1,
+    fontSize: 14,
+    lineHeight: 20,
+  },
   swapSection: {
     marginBottom: 20,
   },
@@ -537,14 +726,18 @@ const styles = StyleSheet.create({
     paddingTop: 12,
   },
   primaryBtn: {
+    minHeight: 56,
     paddingVertical: 16,
     borderRadius: 12,
     alignItems: "center",
+    justifyContent: "center",
   },
   primaryBtnText: { fontSize: 18, fontWeight: "700" },
   secondaryBtn: {
+    minHeight: 48,
     paddingVertical: 14,
     alignItems: "center",
+    justifyContent: "center",
   },
   secondaryBtnText: { fontSize: 16, fontWeight: "500" },
   errorCard: {

@@ -1,6 +1,7 @@
 import { Injectable, Logger } from "@nestjs/common";
 import { Cron, CronExpression } from "@nestjs/schedule";
 import { AbuseSignalService } from "./abuse-signal.service";
+import { DistributedCronLock } from '../common/locks';
 
 @Injectable()
 export class AbuseSignalScheduler {
@@ -9,6 +10,7 @@ export class AbuseSignalScheduler {
   constructor(private readonly abuseSignalService: AbuseSignalService) {}
 
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
+  @DistributedCronLock({ windowMs: 86400000 })
   async pruneExpiredSignals(): Promise<void> {
     this.logger.log("Running daily abuse signal retention cleanup...");
     const count = await this.abuseSignalService.pruneExpiredSignals();

@@ -7,13 +7,14 @@ on:
     - cron: '17 3 * * 0'
   workflow_dispatch:
 
-permissions:
-  contents: read
+# No workflow-wide token scopes: the upload job below declares its own.
+permissions: {}
 
 jobs:
   analyze:
     name: Analyze JavaScript and TypeScript
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       actions: read
       contents: read

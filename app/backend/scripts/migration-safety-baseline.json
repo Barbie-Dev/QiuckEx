@@ -1,0 +1,216 @@
+{
+  "version": 1,
+  "description": "Legacy migrations baselined before lock-safety lint enforcement. New migrations must pass lint or include an explicit -- lock-safety-override: <reason>.",
+  "migrations": {
+    "20250219000000_create_usernames_table.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20250225000000_create_stellar_ingestion_table.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20250225000001_create_notification_tables.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20250326000000_create_recurring_payments_table.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20250327000000_add_username_visibility.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20250327000001_add_fuzzy_search_function.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20250328000000_username_marketplace.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260328000000_create_api_keys_table.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260328000001_create_telegram_bot_tables.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260328000002_add_telegram_channel_to_preferences.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260330000000_add_webhook_secret.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260331000000_create_jobs_table.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260425000000_create_refund_tables.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260426000000_add_pagination_indexes.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260426000000_api_keys_enhancement.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260428000000_create_feature_flags_and_admin_audit.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260428000001_create_analytics_views.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260429000000_create_auto_match_tables.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260429010000_create_analytics_rpc_functions.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260526000000_create_verified_assets.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260528000000_soroban_event_indexer_v1.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260528000001_network_safety_gate_flags.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260530000000_create_contract_registry_entries.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260601000000_create_receipts_table.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260601000000_create_unparsed_soroban_events.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260602000000_add_dual_read_support.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260603090000_add_contract_registry_schema_compatibility.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260625000000_webhook_replay_tooling.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260629000000_add_event_id_to_domain_events.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260629000000_add_payment_link_expiry_hardening.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260630000000_create_abuse_signals_table.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260630000000_create_job_replay_log.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260630000001_add_preview_scope_support.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260630000001_create_notification_template_versions.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260630000002_seed_existing_notification_templates.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260710000000_create_deployment_artifacts.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260724000000_add_username_featured.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260724000000_branch_preview_auto_expiry.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260727000000_create_support_bundle_references_table.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260805000000_create_contract_spec_table.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260806000000_add_seed_reset_settings.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260824000000_create_outbox_table.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260825000000_create_branch_deployments_table.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260826000000_create_contacts_table.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260828000000_create_teams_tables.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260828000000_marketplace_listings_query_indexes.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260829000000_create_recurring_link_templates.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260829000001_template_version_functions.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260830000000_create_reconciliation_runs.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260831000000_add_profile_customization_fields.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260831000000_create_bulk_operations.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260925000000_governance_asset_listing_and_privacy.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260926000000_add_soroban_checkpoint_paging_token.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260926000000_create_reconciliation_runs.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260926000000_create_team_members.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260926000000_recurring_execution_processing_state.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260926000000_soroban_event_dead_letter.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260926000001_secure_marketplace_bids.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260926000002_add_receipt_payload_and_raw_event_archive.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260926000100_add_profile_settings.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260926000200_marketplace_abuse_limits.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260926010000_indexer_anomalies.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260926020000_payment_identity_settlement_constraints.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260928000001_add_username_reservation_expiry.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260928000002_add_username_reconciliation_log.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260929000000_webhook_event_versioning_and_secret_rotation.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260930000000_add_profile_visibility_and_key_rotation.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20260930000000_create_api_compatibility_reports.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20261017000000_merchant_payment_preferences.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    },
+    "20261019000000_marketplace_bid_payment_verification.sql": {
+      "reason": "legacy migration (pre-lint): missing lock_timeout guard"
+    }
+  }
+}

@@ -1,11 +1,12 @@
 "use client";
 
 import { Suspense, useEffect, useMemo, useState, useCallback } from "react";
+import dynamic from "next/dynamic";
 import Link from "next/link";
 import { useSearchParams } from "next/navigation";
-import AnalyticsDashboard from "@/components/AnalyticsDashboard";
 import { NetworkBadge } from "@/components/NetworkBadge";
-import { fetchAnalytics, type AnalyticsData } from "@/hooks/analyticsApi";
+import { fetchAnalytics, clearAnalyticsCache, type AnalyticsData } from "@/hooks/analyticsApi";
+import { getActivePublicKey, subscribeToActivePublicKey } from "@/lib/publicKey";
 import {
   fetchUserBids,
   fetchUserListings,
@@ -16,50 +17,41 @@ import {
 import {
   appendUniqueActivityItems,
   fetchActivityFeed,
-  type ActivityFeedItem,
+  loadActivityFeedCursor,
+  saveActivityFeedCursor,
   type ActivityFeedResponse,
 } from "@/hooks/activityFeedApi";
-import {
-  filterActivityItems,
-  hasActiveFilters,
-  type ActivityFilterState,
-} from "@/lib/activityFilters";
-import { PaymentHistoryFilters } from "@/components/PaymentHistoryFilters";
-import { cacheInvalidator } from "@/lib/cacheInvalidation";
-import { PaymentWizard } from "@/components/PaymentWizard/PaymentWizard";
-import { DashboardSkeleton } from "@/components/skeletons/Skeletons";
+import { formatCurrency } from "@/lib/formatting";
+import { ActivityTransactionTable } from "@/components/ActivityTransactionTable";
+import { toPaymentStatus } from "@/components/PaymentStatusBadge";
+
+// Code-split the charts: recharts (~400 KB) is only needed once the analytics
+// section renders, so keep it out of the route's first-load JS.
+const AnalyticsDashboard = dynamic(
+  () => import("@/components/AnalyticsDashboard"),
+  {
+    ssr: false,
+    loading: () => (
+      <div
+        aria-busy="true"
+        aria-label="Loading analytics"
+        className="h-96 animate-pulse rounded-3xl border border-border bg-card"
+      />
+    ),
+  },
+);
+
+type DashboardResponse = {
+  items: ActivityFeedItem[];
+  degraded: boolean;
+};
 
 function toAnchorId(prefix: string, value: string) {
   return `${prefix}-${value.toLowerCase().replace(/[^a-z0-9]+/g, "-")}`;
 }
 
-function getStatusClasses(status: ActivityFeedItem["status"]) {
-  switch (status) {
-    case "Pending":
-      return "border-amber-300/40 bg-amber-400/10 text-warning";
-    case "Settled":
-      return "border-emerald-300/40 bg-emerald-400/10 text-success";
-    default:
-      return "border-slate-300/40 bg-slate-400/10 text-muted";
-  }
-}
-
-function shortAddress(key: string): string {
-  if (key.length <= 12) return key;
-  return `${key.slice(0, 6)}…${key.slice(-4)}`;
-}
-
 const FOCUS_RING_CLASS =
   "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-indigo-300 focus-visible:ring-offset-2 focus-visible:ring-offset-background";
-
-function formatCurrency(val: number): string {
-  return new Intl.NumberFormat("en-US", {
-    style: "currency",
-    currency: "USD",
-    minimumFractionDigits: 2,
-    maximumFractionDigits: 2,
-  }).format(val);
-}
 
 function DashboardContent() {
   const searchParams = useSearchParams();
@@ -69,32 +61,58 @@ function DashboardContent() {
   const [loadingMore, setLoadingMore] = useState(false);
   const [userBids, setUserBids] = useState<UserBid[]>([]);
   const [userListings, setUserListings] = useState<UserListing[]>([]);
-  const [bidsLoading, setBidsLoading] = useState(true);
-  const [listingsLoading, setListingsLoading] = useState(true);
-  const [bidsError, setBidsError] = useState<string | null>(null);
-  const [listingsError, setListingsError] = useState<string | null>(null);
-  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [feedRetryCount, setFeedRetryCount] = useState(0);
   const [wizardOpen, setWizardOpen] = useState(false);
 
+  const [activePublicKey, setActivePublicKey] = useState(() => getActivePublicKey());
+  const activePublicKeyRef = useRef(activePublicKey);
+  activePublicKeyRef.current = activePublicKey;
+
+  // Switching accounts must drop any rows fetched for the previous key immediately,
+  // and any response already in flight for that previous key must be ignored once
+  // it resolves rather than overwriting the newly active account's view.
+  useEffect(() => {
+    return subscribeToActivePublicKey((nextPublicKey) => {
+      if (nextPublicKey === activePublicKeyRef.current) {
+        return;
+      }
+      clearAnalyticsCache();
+      setData(null);
+      setUserBids([]);
+      setUserListings([]);
+      setMetricsData(null);
+      setActivePublicKey(nextPublicKey);
+    });
+  }, []);
+
   const refreshActivity = useCallback(async () => {
+    const forPublicKey = activePublicKeyRef.current;
     setLoading(true);
     setError(null);
     try {
-      const refreshed = await fetchActivityFeed(20);
+      const refreshed = await fetchActivityFeed(20, undefined, forPublicKey);
+      if (activePublicKeyRef.current !== forPublicKey) {
+        return;
+      }
       setData((current) =>
         refreshed.degraded && current
           ? { ...current, degraded: true, error: refreshed.error }
           : refreshed,
       );
     } catch (err: unknown) {
+      if (activePublicKeyRef.current !== forPublicKey) {
+        return;
+      }
       setError(err instanceof Error ? err.message : "Activity could not be loaded.");
     } finally {
-      setLoading(false);
+      if (activePublicKeyRef.current === forPublicKey) {
+        setLoading(false);
+      }
     }
   }, []);
 
   const [metricsData, setMetricsData] = useState<AnalyticsData | null>(null);
+  const [metricsFreshness, setMetricsFreshness] = useState<AnalyticsFreshness | null>(null);
   const [metricsLoading, setMetricsLoading] = useState(true);
   const [metricsError, setMetricsError] = useState<string | null>(null);
   const [activityFilters, setActivityFilters] = useState<ActivityFilterState>({
@@ -104,27 +122,44 @@ function DashboardContent() {
   });
 
   const loadMetrics = useCallback(async () => {
+    const forPublicKey = activePublicKeyRef.current;
     setMetricsLoading(true);
     setMetricsError(null);
     try {
-      const data = await fetchAnalytics("30d");
+      const data = await fetchAnalytics("30d", forPublicKey);
+      if (activePublicKeyRef.current !== forPublicKey) {
+        return;
+      }
       setMetricsData(data);
+      setMetricsFreshness(getAnalyticsFreshness("30d") ?? null);
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : "Failed to load backend metrics";
+      const message =
+        err instanceof Error ? err.message : "Failed to load backend metrics";
       setMetricsError(message);
     } finally {
-      setMetricsLoading(false);
+      if (activePublicKeyRef.current === forPublicKey) {
+        setMetricsLoading(false);
+      }
     }
   }, []);
 
   useEffect(() => {
     void loadMetrics();
-  }, [loadMetrics]);
+  }, [loadMetrics, activePublicKey]);
 
   useEffect(() => {
+    const forPublicKey = activePublicKeyRef.current;
     void refreshActivity();
-    void fetchUserBids().then(setUserBids);
-    void fetchUserListings().then(setUserListings);
+    void fetchUserBids(forPublicKey).then((bids) => {
+      if (activePublicKeyRef.current === forPublicKey) {
+        setUserBids(bids);
+      }
+    });
+    void fetchUserListings(forPublicKey).then((listings) => {
+      if (activePublicKeyRef.current === forPublicKey) {
+        setUserListings(listings);
+      }
+    });
 
     const unsubscribe = cacheInvalidator.subscribe((event) => {
       if (
@@ -133,20 +168,11 @@ function DashboardContent() {
         event.type === "activity_feed_cleared"
       ) {
         void refreshActivity();
-        void loadMetrics();
+        void loadMetrics({ forceRefresh: true });
       }
     });
     return () => unsubscribe();
-  }, [feedRetryCount, loadMetrics, refreshActivity]);
-
-  useEffect(() => {
-    if (!statusMessage) {
-      return;
-    }
-
-    const timer = window.setTimeout(() => setStatusMessage(null), 3200);
-    return () => window.clearTimeout(timer);
-  }, [statusMessage]);
+  }, [feedRetryCount, loadMetrics, refreshActivity, activePublicKey]);
 
   const highlightedTransaction = searchParams.get("tx");
   const highlightedBid = searchParams.get("bid");
@@ -245,16 +271,26 @@ function DashboardContent() {
   const handleLoadMore = async () => {
     if (!data?.nextCursor || loadingMore) return;
     const previousData = data;
+    const forPublicKey = activePublicKeyRef.current;
     setLoadingMore(true);
     try {
-      const nextPage = await fetchActivityFeed(20, previousData.nextCursor);
+      const nextPage = await fetchActivityFeed(20, previousData.nextCursor, forPublicKey);
+      if (activePublicKeyRef.current !== forPublicKey) {
+        return;
+      }
       setData({
         ...nextPage,
         items: appendUniqueActivityItems(previousData.items, nextPage.items),
         nextCursor: nextPage.degraded ? previousData.nextCursor : nextPage.nextCursor,
-      });
+      };
+      setData(merged);
+      if (!nextPage.degraded) {
+        saveActivityFeedCursor(merged.nextCursor);
+      }
     } finally {
-      setLoadingMore(false);
+      if (activePublicKeyRef.current === forPublicKey) {
+        setLoadingMore(false);
+      }
     }
   };
 
@@ -312,7 +348,10 @@ function DashboardContent() {
       <div className="fixed bottom-[-20%] right-[-30%] h-[50%] w-[50%] rounded-full bg-purple-500/5 blur-[100px]" />
 
       <aside className="fixed left-0 top-0 z-20 hidden h-screen w-72 flex-col border-r border-border bg-card backdrop-blur-3xl md:flex">
-        <nav className="flex-1 space-y-2 px-4 py-20" aria-label="Dashboard navigation">
+        <nav
+          className="flex-1 space-y-2 px-4 py-20"
+          aria-label="Dashboard navigation"
+        >
           <Link
             href="/dashboard"
             aria-current="page"
@@ -341,7 +380,10 @@ function DashboardContent() {
         </nav>
       </aside>
 
-      <main id="dashboard-main" className="relative z-10 p-4 sm:p-6 md:ml-72 md:p-12">
+      <main
+        id="dashboard-main"
+        className="relative z-10 p-4 sm:p-6 md:ml-72 md:p-12"
+      >
         <header className="mb-10 flex flex-col gap-6 md:mb-16 md:flex-row md:items-start md:justify-between">
           <div>
             <nav className="mb-2 flex items-center gap-2 text-xs font-semibold uppercase tracking-[0.24em] text-subtle md:mb-4">
@@ -375,9 +417,10 @@ function DashboardContent() {
             </Link>
             <button
               type="button"
-              onClick={() => setStatusMessage("Withdraw flow coming soon.")}
-              className={`rounded-xl bg-indigo-500 px-4 py-3 font-semibold text-white shadow-lg transition hover:bg-indigo-400 ${FOCUS_RING_CLASS}`}
-              aria-label="Withdraw funds"
+              disabled
+              className={`cursor-not-allowed rounded-xl bg-surface-strong px-4 py-3 font-semibold text-muted opacity-60 shadow-none ${FOCUS_RING_CLASS}`}
+              aria-label="Withdraw funds (currently unavailable)"
+              title="Withdrawals are not available yet."
             >
               Withdraw funds
             </button>
@@ -390,9 +433,21 @@ function DashboardContent() {
               {spotlightMessage}
             </p>
           ) : null}
-          <p aria-live="polite" className="text-sm text-muted">
-            {statusMessage ??
-              "Notifications can jump you directly into payments, active bids, and listing updates."}
+          <p className="text-sm text-muted">
+            Notifications can jump you directly into payments, active bids, and listing updates.
+          </p>
+          <p aria-live="polite" className="sr-only" data-testid="payment-status-announcer">
+            {filteredActivityItems.length > 0
+              ? `Showing ${filteredActivityItems.length} payment${
+                  filteredActivityItems.length === 1 ? "" : "s"
+                }. Statuses: ${Array.from(
+                  new Set(
+                    filteredActivityItems.map((item) =>
+                      toPaymentStatus(item.status),
+                    ),
+                  ),
+                ).join(", ")}.`
+              : ""}
           </p>
           {wizardOpen ? (
             <PaymentWizard onClose={() => setWizardOpen(false)} />
@@ -408,7 +463,9 @@ function DashboardContent() {
             </>
           ) : metricsError ? (
             <div className="col-span-full rounded-3xl border border-red-500/20 bg-surface p-6 text-center">
-              <p className="text-sm font-semibold text-danger">Failed to load backend metrics: {metricsError}</p>
+              <p className="text-sm font-semibold text-danger">
+                Failed to load backend metrics: {metricsError}
+              </p>
               <button
                 onClick={() => void loadMetrics()}
                 className="mt-3 rounded-xl bg-indigo-500 px-4 py-2 text-xs font-bold text-white transition hover:bg-indigo-400"
@@ -428,14 +485,28 @@ function DashboardContent() {
                 </p>
                 <div className="flex items-baseline gap-2">
                   <p className="text-4xl font-semibold text-foreground">
-                    {formatCurrency(metricsData?.summary.totalVolume ?? 0)}
+                    {formatCurrency(
+                      metricsData?.summary.totalVolume ?? 0,
+                      "USD",
+                    )}
                   </p>
-                  <span className="rounded-full bg-emerald-400/10 px-2 py-1 text-xs font-semibold text-success">
-                    Live Backend Data
-                  </span>
+                  {metricsFreshness?.failed ? (
+                    <span className="rounded-full bg-danger/10 px-2 py-1 text-xs font-semibold text-danger">
+                      Unavailable
+                    </span>
+                  ) : metricsFreshness?.cached ? (
+                    <span className="rounded-full bg-amber-400/10 px-2 py-1 text-xs font-semibold text-amber-500">
+                      Cached
+                    </span>
+                  ) : (
+                    <span className="rounded-full bg-emerald-400/10 px-2 py-1 text-xs font-semibold text-success">
+                      Live Backend Data
+                    </span>
+                  )}
                 </div>
                 <p className="mt-2 text-xs text-subtle">
-                  Avg tx size: {formatCurrency(metricsData?.summary.avgTxSize ?? 0)}
+                  Avg tx size:{" "}
+                  {formatCurrency(metricsData?.summary.avgTxSize ?? 0, "USD")}
                 </p>
               </div>
 
@@ -455,11 +526,14 @@ function DashboardContent() {
                 <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-surface-strong">
                   <div
                     className="h-full bg-indigo-400 transition-all duration-500"
-                    style={{ width: `${Math.min(Math.max(metricsData?.summary.conversionRate ?? 100, 0), 100)}%` }}
+                    style={{
+                      width: `${Math.min(Math.max(metricsData?.summary.conversionRate ?? 100, 0), 100)}%`,
+                    }}
                   />
                 </div>
                 <p className="mt-2 text-xs text-subtle">
-                  {metricsData?.summary.successfulTx ?? 0} settled, {metricsData?.summary.failedTx ?? 0} failed
+                  {metricsData?.summary.successfulTx ?? 0} settled,{" "}
+                  {metricsData?.summary.failedTx ?? 0} failed
                 </p>
               </div>
 
@@ -469,11 +543,15 @@ function DashboardContent() {
                   Available Payout
                 </p>
                 <p className="text-4xl font-semibold text-white">
-                  {formatCurrency((metricsData?.summary.totalVolume ?? 0) * 0.85).replace("$", "")}{" "}
+                  {formatCurrency(
+                    (metricsData?.summary.totalVolume ?? 0) * 0.85,
+                    "USD",
+                  ).replace("$", "")}{" "}
                   <span className="text-xl opacity-80">USDC</span>
                 </p>
                 <p className="mt-3 text-xs text-white/90">
-                  {metricsData?.summary.refundCount ?? 0} refunds • Estimated settlement: 3 seconds
+                  {metricsData?.summary.refundCount ?? 0} refunds • Estimated
+                  settlement: 3 seconds
                 </p>
               </div>
             </>
@@ -491,7 +569,9 @@ function DashboardContent() {
         >
           <div className="flex flex-col justify-between gap-4 border-b border-border p-6 sm:flex-row sm:p-10">
             <div>
-              <h2 className="text-2xl font-semibold text-foreground">Activity Feed</h2>
+              <h2 className="text-2xl font-semibold text-foreground">
+                Activity Feed
+              </h2>
               <p className="mt-1 text-sm text-muted">
                 Live payment history fetched from the Stellar network.
               </p>
@@ -576,149 +656,10 @@ function DashboardContent() {
             </div>
           ) : (
             <>
-              <div className="border-b border-border bg-surface/60 p-6 sm:p-8">
-                <PaymentHistoryFilters
-                  allItems={data?.items ?? []}
-                  filteredItems={filteredActivityItems}
-                  filters={activityFilters}
-                  onFiltersChange={setActivityFilters}
-                  assetOptions={assetOptions}
-                />
-              </div>
-
-              {filteredActivityItems.length === 0 ? (
-                <div className="flex flex-col items-center justify-center px-6 py-16 text-center sm:px-10">
-                  <div className="mb-4 flex h-16 w-16 items-center justify-center rounded-full bg-surface">
-                    <svg
-                      className="h-8 w-8 text-muted"
-                      fill="none"
-                      viewBox="0 0 24 24"
-                      stroke="currentColor"
-                      strokeWidth={1.5}
-                      aria-hidden="true"
-                    >
-                      <path
-                        strokeLinecap="round"
-                        strokeLinejoin="round"
-                        d="M21 21 16.65 16.65M11 7a4 4 0 1 1 0 8a4 4 0 0 1 0-8Z"
-                      />
-                    </svg>
-                  </div>
-                  <h3 className="text-lg font-semibold text-foreground">
-                    No transactions match these filters
-                  </h3>
-                  <p className="mt-2 max-w-md text-sm text-muted">
-                    Try a different keyword, status, or asset to find the payment you need.
-                  </p>
-                  <button
-                    type="button"
-                    onClick={clearActivityFilters}
-                    className={`mt-6 rounded-xl bg-indigo-500 px-5 py-2.5 text-sm font-semibold text-white shadow-lg transition hover:bg-indigo-400 ${FOCUS_RING_CLASS}`}
-                  >
-                    Clear filters
-                  </button>
-                  {data?.nextCursor ? (
-                    <button
-                      type="button"
-                      onClick={handleLoadMore}
-                      disabled={loadingMore}
-                      className={`mt-3 rounded-xl border border-border bg-card px-4 py-2 text-sm font-semibold text-foreground transition hover:border-indigo-300/40 disabled:opacity-50 ${FOCUS_RING_CLASS}`}
-                    >
-                      {loadingMore ? "Loading payments..." : "Load more payments"}
-                    </button>
-                  ) : null}
-                </div>
-              ) : (
-                <>
-                  <div className="overflow-x-auto">
-                    <table className="min-w-[700px] w-full text-left">
-                      <caption className="sr-only">
-                        Recent payment activity from the Stellar network.
-                      </caption>
-                      <thead>
-                        <tr className="border-b border-border text-[10px] font-semibold uppercase tracking-[0.24em] text-muted">
-                          <th className="px-6 py-4 sm:px-10 sm:py-6">Transaction</th>
-                          <th className="px-6 py-4 sm:px-10 sm:py-6">Amount</th>
-                          <th className="px-6 py-4 sm:px-10 sm:py-6">Memo / Status</th>
-                          <th className="px-6 py-4 sm:px-10 sm:py-6">From / To</th>
-                          <th className="px-6 py-4 sm:px-10 sm:py-6">Date</th>
-                        </tr>
-                      </thead>
-
-                      <tbody className="divide-y divide-border">
-                        {filteredActivityItems.map((item, index) => {
-                          const isHighlighted =
-                            item.id === highlightedTransaction;
-
-                          return (
-                            <tr
-                              key={item.id}
-                              id={toAnchorId("transaction", item.id)}
-                              tabIndex={-1}
-                              className={`transition ${
-                                isHighlighted
-                                  ? "bg-indigo-500/10"
-                                  : "hover:bg-surface"
-                              }`}
-                            >
-                              <td className="px-6 py-6 sm:px-10">
-                                <div className="flex items-center gap-3">
-                                  <span className="flex h-8 w-8 items-center justify-center rounded-lg bg-surface font-mono text-[10px] opacity-70">
-                                    #{index + 1}
-                                  </span>
-                                  <span className="font-mono text-sm text-foreground sm:text-base">
-                                    {shortAddress(item.id)}
-                                  </span>
-                                </div>
-                              </td>
-                              <td className="px-6 py-6 text-lg font-semibold sm:px-10">
-                                {item.amount} {item.asset}
-                              </td>
-                              <td className="px-6 py-6 sm:px-10">
-                                <div className="flex flex-col gap-1.5">
-                                  {item.memo ? (
-                                    <span className="font-semibold text-foreground">
-                                      {item.memo}
-                                    </span>
-                                  ) : (
-                                    <span className="text-xs italic text-subtle">
-                                      No memo
-                                    </span>
-                                  )}
-                                  <span
-                                    className={`inline-flex w-fit items-center rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase tracking-[0.24em] ${getStatusClasses(
-                                      item.status,
-                                    )}`}
-                                  >
-                                    {item.status}
-                                  </span>
-                                </div>
-                              </td>
-                              <td className="px-6 py-6 sm:px-10">
-                                <div className="flex flex-col gap-1">
-                                  <span className="text-xs text-muted">
-                                    From:{" "}
-                                    <span className="font-mono text-subtle">
-                                      {shortAddress(item.source)}
-                                    </span>
-                                  </span>
-                                  <span className="text-xs text-muted">
-                                    To:{" "}
-                                    <span className="font-mono text-subtle">
-                                      {shortAddress(item.destination)}
-                                    </span>
-                                  </span>
-                                </div>
-                              </td>
-                              <td className="px-6 py-6 text-muted sm:px-10">
-                                {item.date}
-                              </td>
-                            </tr>
-                          );
-                        })}
-                      </tbody>
-                    </table>
-                  </div>
+              <ActivityTransactionTable
+                items={filteredActivityItems}
+                highlightedTransaction={highlightedTransaction}
+              />
 
                   <div className="flex flex-col items-center gap-4 bg-surface p-6 text-center sm:p-8">
                     {data?.nextCursor ? (
@@ -820,19 +761,8 @@ function DashboardContent() {
               <h3 className="mb-5 text-sm font-semibold uppercase tracking-[0.24em] text-muted">
                 My Listings
               </h3>
-              {listingsLoading ? (
-                <p role="status" className="text-sm text-muted">Loading your listings...</p>
-              ) : listingsError ? (
-                <div className="space-y-2" role="alert">
-                  <p className="text-sm text-danger">Your listings could not be loaded: {listingsError}</p>
-                  <button type="button" onClick={handleRetry} className="text-sm font-semibold text-brand underline">
-                    Retry dashboard data
-                  </button>
-                </div>
-              ) : userListings.length === 0 ? (
-                <p className="text-sm text-muted">
-                  No usernames listed yet.
-                </p>
+              {userListings.length === 0 ? (
+                <p className="text-sm text-muted">No usernames listed yet.</p>
               ) : (
                 <div className="space-y-3">
                   {userListings.map((listing) => (
@@ -883,9 +813,7 @@ function DashboardContent() {
 
 export default function Dashboard() {
   return (
-    <Suspense
-      fallback={<DashboardSkeleton />}
-    >
+    <Suspense fallback={<p className="text-muted">Loading dashboard...</p>}>
       <DashboardContent />
     </Suspense>
   );

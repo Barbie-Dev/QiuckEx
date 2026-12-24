@@ -122,6 +122,39 @@ export class RedisService implements OnModuleDestroy {
     }
   }
 
+  /**
+   * Acquire a lease: `SET key token NX PX ttl`.
+   * Returns true (acquired), false (held by someone else), or null when Redis is
+   * unavailable. Callers must treat null as "cannot coordinate" and not run the work.
+   */
+  async acquireLease(key: string, token: string, ttlMs: number): Promise<boolean | null> {
+    if (!this.isReady || !this.client) return null;
+    try {
+      const result = await this.client.set(key, token, "PX", ttlMs, "NX");
+      return result === "OK";
+    } catch (err) {
+      this.logger.debug(`Redis acquireLease failed for ${key}: ${err}`);
+      return null;
+    }
+  }
+
+  /**
+   * Release a lease only if this caller still owns it (compare-and-delete in Lua),
+   * so an expired lease that another replica now holds is never deleted.
+   */
+  async releaseLease(key: string, token: string): Promise<boolean> {
+    if (!this.isReady || !this.client) return false;
+    const script =
+      "if redis.call('get', KEYS[1]) == ARGV[1] then return redis.call('del', KEYS[1]) else return 0 end";
+    try {
+      const deleted = await this.client.eval(script, 1, key, token);
+      return Number(deleted) === 1;
+    } catch (err) {
+      this.logger.debug(`Redis releaseLease failed for ${key}: ${err}`);
+      return false;
+    }
+  }
+
   async onModuleDestroy(): Promise<void> {
     if (this.client) {
       try {

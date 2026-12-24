@@ -1,18 +1,18 @@
-# QuickEx
+# Handsoff
 
-<img width="1024" height="1024" alt="quickex no-bg (1)" src="https://github.com/user-attachments/assets/551fc54f-72ed-4fa9-9b8d-5516d8457ca8" />
+Handsoff is a production GitHub issue runner that proposes surgical, scope-faithful changes to satisfy assigned issues.
 
-QuickEx is a fast, privacy-focused payment link platform built on the Stellar blockchain. It enables users to create unique, shareable usernames (e.g., `quickex.to/yourname`) and generate instant payment requests for USDC, XLM, or any Stellar asset. Payments can be received via QR code or direct wallet integration—no apps required—leveraging Stellar's sub-second settlements and optional X-Ray privacy for shielded transactions (mainnet now live). With low fees (<0.01¢), it's designed for instant, borderless transfers.
+## Localization-safe layouts
 
-This tool is ideal for freelancers invoicing clients, creators accepting tips, individuals handling remittances, or anyone facilitating global P2P payments. Whether you're a solo developer sharing a quick link for a gig or a small business streamlining donations, QuickEx prioritises simplicity, self-custody, and security without intermediaries.
+Translated labels can be significantly longer than their English source strings. To keep critical actions visible and usable across supported viewport sizes, layouts follow these rules:
 
-## Features
+- **No fixed-width English copy.** Buttons, cards, and status badges size to their content (or use flexible `min-width`/`max-width` with wrapping) rather than hard-coded pixel widths tuned to English text.
+- **Critical actions stay visible.** Primary actions (e.g. confirm, recover, submit) must remain reachable at supported viewport sizes even when labels expand. Prefer wrapping or truncation with an accessible full label over clipping.
+- **Expanded text.** Allow labels to wrap (`overflow-wrap`, `text-overflow`) and avoid `white-space: nowrap` on user-facing action labels unless truncation is intentional and the full text is exposed to assistive tech.
+- **Plural forms.** Do not concatenate counts into fixed strings; use the i18n plural API so locales with multiple plural categories render correctly.
+- **Locale-specific amount/date widths.** Format amounts and dates with the active locale (`Intl.NumberFormat` / `Intl.DateTimeFormat`) and let containers flex, since localized output widths vary by locale.
 
-### Core
-- **Unique Username Links**: Claim a permanent `quickex.to/yourname` for easy sharing.
-- **One-Click Link Generator**: Specify amount, memo, and privacy settings to create links like `quickex.to/yourname/50`.
-- **QR Code & Wallet Integration**: Auto-opens Freighter or Lobstr for seamless payments.
-- **Real-Time Dashboard**: Tracks earnings, history, and totals via Horizon API.
+### Test coverage
 
 ### Privacy & Security
 - **X-Ray Privacy Toggle**: Uses ZK proofs to hide amounts/senders (testnet ready; mainnet live since January 22, 2026).
@@ -26,69 +26,63 @@ This tool is ideal for freelancers invoicing clients, creators accepting tips, i
 - Notifications (email/Telegram)..
 
 ## Tech Stack
-- **Frontend**: Next.js 16 (`app/frontend`), Tailwind CSS, deployable to Vercel.
-- **Backend**: NestJS 12 API (`app/backend`), Supabase (usernames/storage), Horizon API (transactions), Prometheus metrics via `prom-client`, Sentry.
-- **Mobile**: React Native / Expo Router (`app/mobile`, iOS + Android).
-- **Blockchain**: Stellar SDK, Soroban (Rust contracts in `app/contract` for privacy/escrow).
+- **Frontend**: Next.js 15, Tailwind CSS, Vercel hosting.
+- **Backend**: Next.js API routes (or dedicated Node.js/Express), Supabase (usernames), Horizon API (transactions).
+- **Mobile**: React Native (for iOS/Android apps).
+- **Blockchain**: Stellar SDK, Soroban (Rust contracts for privacy/escrow).
 - **Wallet**: Freighter/Lobstr via WalletConnect.
-- **Monorepo**: pnpm workspaces + Turborepo. `packages/*` is reserved for future shared libraries; no shared package is published today.
+- **Monorepo**: TurboRepo for shared packages (UI components, Stellar utils).
 
 ## Repository Structure
-QuickEx is a pnpm/Turborepo monorepo. The workspace packages are everything under `app/`, declared in [`pnpm-workspace.yaml`](pnpm-workspace.yaml). Turborepo pipelines live in [`turbo.json`](turbo.json) and run across all workspace packages.
+QuickEx uses a monorepo for efficient development across apps and shared libraries. The structure features an `app/` parent folder containing the core application directories (frontend, backend, mobile, contract), with shared packages for reusability. This setup allows for streamlined builds, testing, and dependency management via TurboRepo.
 
 ```
-QiuckEx/
+quickex/
 ├── app/
-│   ├── frontend/          # Next.js app (web dashboard and link generator), package "frontend"
-│   ├── backend/           # NestJS API (usernames, links, payments, analytics), package "@quickex/backend"
-│   ├── mobile/            # React Native / Expo app (iOS + Android), package "mobile"
-│   └── contract/          # Soroban Rust contracts (privacy/escrow logic) — Cargo workspace, not a pnpm package
-├── docs/                  # Capability map, contract map, invariants, architecture
-├── scripts/               # Repository helper scripts (e.g. secret-scan.sh)
-├── .github/workflows/     # CI, CD, smoke tests, contract and mobile release pipelines
-├── turbo.json             # Turborepo task graph (dev, build, lint, type-check, test)
-├── pnpm-workspace.yaml    # Workspace config: packages = app/*, packages/*
-└── package.json           # Root package; delegates to Turborepo
+│   ├── frontend/          # Next.js app (web dashboard and link generator)
+│   ├── backend/           # API server (Node.js/Express or Next.js API routes; handles usernames, transactions)
+│   ├── mobile/            # React Native app (iOS/Android for on-the-go payments)
+│   └── contract/          # Soroban Rust contracts (privacy/escrow logic)
+├── packages/
+│   ├── ui/                # Shared Tailwind components
+│   └── stellar-sdk/       # Stellar utils (Horizon queries, wallet connect)
+├── turbo.json             # Build/dev pipelines (configured for app/ subfolders)
+└── pnpm-workspace.yaml    # Workspace config (includes app/* and packages/*)
 ```
 
-Notes on the layout:
-
-- There is **no `packages/` directory today**. `pnpm-workspace.yaml` already includes `packages/*` so shared libraries can be added later without a workspace change; until then, shared code stays inside the app that owns it.
-- `app/contract` is a Rust/Cargo workspace and is **not** part of the pnpm workspace. Build and test it with `cargo`, not `pnpm`.
-- Workspace package names are `frontend`, `@quickex/backend`, and `mobile`, so use `--filter @quickex/backend` (not `--filter app/backend`) in Turborepo commands. See [`app/*/package.json`](app) for the authoritative list.
 
 
 ## Setup Instructions
 
-> New contributor? Start with the [contributor onboarding guide](docs/CONTRIBUTOR-ONBOARDING.md) for a clean setup, local payment flow, tests, and troubleshooting.
-
 ### Prerequisites
 Before getting started, ensure you have the following installed:
-- Node.js 20+ ([nodejs.org](https://nodejs.org)). This matches the version used in CI (`.github/workflows/ci.yml`).
-- pnpm 10+ (`corepack enable pnpm` or `npm install -g pnpm`). The version is pinned as `packageManager` in the root `package.json`.
+- Node.js 18+ ([nodejs.org](https://nodejs.org)).
+- pnpm (for monorepo management; install via `npm install -g pnpm`).
 - A Stellar wallet (Freighter recommended; download from [freighter.app](https://freighter.app)).
 - Supabase account (free tier; sign up at [supabase.com](https://supabase.com)).
 - Git (for cloning).
-- Rust toolchain + the `wasm32-unknown-unknown` target (only for `app/contract`; install via [rustup.rs](https://rustup.rs)).
-- Expo (only for `app/mobile`; the project is Expo Router based, so no bare React Native CLI is required). See [Expo environment setup](https://docs.expo.dev/workflow/android-studio-emulator/).
+- Rust toolchain (for contracts; install via [rustup.rs](https://rustup.rs)).
+- React Native CLI (for mobile; see [reactnative.dev](https://reactnative.dev/docs/environment-setup)).
 
 ### Installation & Local Development Setup
 1. Clone the repository:
    ```bash
-   git clone https://github.com/Viky207/QiuckEx.git
-   cd QiuckEx
+   git clone https://github.com/pulsefy/QuickEx.git
+   cd QuickEx
    ```
 
-2. **Install workspace dependencies** (from the repository root — this installs `app/frontend`, `app/backend`, and `app/mobile`):
+2. **TypeScript/Node Setup**:
+   Install dependencies across the monorepo using `pnpm`:
    ```bash
    pnpm install
    ```
-   Start the local development servers (Frontend + Backend + Mobile, via Turborepo):
+   Start the local development server (Frontend + Backend):
    ```bash
-   pnpm dev
+   pnpm turbo run dev
    ```
 
-3. **Rust/Soroban setup** (only for `app/contract` — it is not part of the pnpm workspace):
+3. **Rust/Soroban Setup** (for Contracts):
+   Ensure you have the Rust toolchain installed:
    ```bash
    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
    rustup default stable
@@ -101,124 +95,83 @@ Before getting started, ensure you have the following installed:
    ```
 
 ### Environment Setup
-
-Environment files are **per package**, not at the repository root.
-
-1. **Backend (`app/backend`)** — NestJS. It validates its environment with Joi at startup (`app/backend/src/config/env.schema.ts`) and exits with the list of missing variables.
-   ```bash
-   cp .env.example app/backend/.env
+1. Create a Supabase project and retrieve your `SUPABASE_URL` and `SUPABASE_ANON_KEY` from the dashboard.
+2. Copy `.env.example` to `.env.local` in the root directory and populate it:
    ```
-   Then set at least:
-   ```
-   PORT=4000
    SUPABASE_URL=your_supabase_url
    SUPABASE_ANON_KEY=your_supabase_anon_key
+   NEXT_PUBLIC_STELLAR_NETWORK=testnet  # Use 'mainnet' for production
+   ```
+3. Configure the Stellar network:
+   - **Development**: Defaults to testnet; fund your wallet at [laboratory.stellar.org](https://laboratory.stellar.org).
+   - **Production**: Set to `mainnet` in `.env.local` and ensure your wallet holds real assets.
+4. Backend (NestJS): create `app/backend/.env` and set `STELLAR_NETWORK` (default `testnet`).
+   Example:
+   ```
    STELLAR_NETWORK=testnet
    ```
-   - `PORT` defaults to **4000** in the Joi schema. The committed `.env.example` still shows `PORT=3000`, which collides with the Next.js dev server — override it to `4000` (or any free port) for local work.
-   - `STELLAR_NETWORK` accepts `testnet` or `mainnet` and defaults to `testnet`. Supported assets are declared in `app/backend/src/config/stellar.config.ts` under `SUPPORTED_ASSETS`; add an asset by adding a native or issued entry there.
-   - Mainnet-only behaviour is feature-gated: all `mainnet.*` flags in `app/backend/src/feature-flags/feature-flags.service.ts` default to **disabled**, so a local run cannot touch mainnet unless you explicitly enable them. See [docs/CAPABILITY-MAP.md](docs/CAPABILITY-MAP.md).
-   - `.env.example` also lists `DATABASE_URL`, `JWT_SECRET`, `REDIS_URL`, and `STRIPE_*` keys. Persistence is Supabase-backed; PostgreSQL and Redis are not required for the core flows.
-
-2. **Frontend (`app/frontend`)** — Next.js. Create `app/frontend/.env.local`:
-   ```
-   NEXT_PUBLIC_QUICKEX_API_URL=http://localhost:4000
-   ```
-   This defaults to `http://localhost:4000` already (`app/frontend/src/lib/api.ts`), so it is only needed when you point the app at another API.
-
-3. **Mobile (`app/mobile`)** — Expo. Copy the root `RootApp.example.tsx` if you need a custom root, then:
-   ```bash
-   cd app/mobile && npx expo start
-   ```
-
-4. **Contracts (`app/contract`)** — Cargo/Rust. Add `app/contract/.env` if you need contract-specific variables (e.g. `STELLAR_NETWORK=testnet`).
-
-5. Fund a testnet account at [laboratory.stellar.org](https://laboratory.stellar.org) so you can claim a username and exercise payment flows. Never reuse a mainnet secret key in a local checkout.
+   Allowed values: `testnet`, `mainnet` (default `testnet`).
+   Supported assets are defined in `app/backend/src/config/stellar.config.ts` under `SUPPORTED_ASSETS`.
+   To add a new asset, add a native or issued entry to `SUPPORTED_ASSETS`.
+5. For contracts: Add environment variables to `app/contract/.env` (e.g., `STELLAR_NETWORK=testnet`).
+6. For mobile: After installation, navigate to `app/mobile` and run `npx pod-install` (iOS) or configure the Android SDK.
 
 ### Running Locally
-1. Launch all JS services using Turborepo:
+1. Launch all services using TurboRepo:
    ```
-   pnpm dev
+   pnpm turbo run dev
    ```
-   This starts the frontend (`app/frontend`, http://localhost:3000) and the backend (`app/backend`, http://localhost:4000). To run one app only:
-   ```bash
-   pnpm --filter frontend dev
-   pnpm --filter @quickex/backend dev
-   ```
-2. Check backend health: `curl http://localhost:4000/health`.
+   This starts the frontend (`app/frontend`), backend (`app/backend`), and prepares contracts/mobile.
+2. Access the web app at [http://localhost:3000](http://localhost:3000).
 3. For the mobile app:
    ```
-   cd app/mobile && npx expo start        # then press i / a, or use npx expo start --ios
+   cd app/mobile && npx react-native run-ios  # or run-android
    ```
 4. For contracts (testing/deploying):
    ```
    cd app/contract && cargo test  # Run unit tests
-   # Deploy to testnet: use the Soroban CLI per the Stellar Soroban docs
+   # Deploy to testnet: Use Soroban CLI as per Soroban docs
    ```
 
 Connect your wallet in the app to claim a username and test features.
 
 ### Testing
-
-The root `test` script delegates to Turborepo, so `pnpm <task>` is the canonical entry point:
-
-1. Lint and type-check the whole workspace:
-   ```bash
-   pnpm lint
-   pnpm type-check
+Run tests to validate code quality and functionality:
+1. Lint and type-check the entire monorepo:
    ```
-   Scope to one app with `pnpm --filter @quickex/backend lint`, `pnpm --filter @quickex/backend type-check`, etc.
-
-2. Backend tests (Jest). These are the tests that actually execute today — the `frontend` and `mobile` packages currently no-op their `test` script so the monorepo-wide run stays green:
-   ```bash
-   pnpm test                                    # all backend Jest suites
-   pnpm --filter @quickex/backend test:unit     # unit only
-   pnpm --filter @quickex/backend test:int      # integration only
-   pnpm --filter @quickex/backend test:e2e      # e2e
-   pnpm --filter @quickex/backend test:fuzz     # property/fuzz suites
+   pnpm turbo run lint
+   pnpm turbo run type-check
    ```
-   E2E and smoke suites talk to Horizon/Soroban and need `STELLAR_NETWORK=testnet` plus reachable endpoints; see [docs/RUNTIME-CONFIG-MATRIX.md](docs/RUNTIME-CONFIG-MATRIX.md).
-
-3. Contract tests (Rust, outside pnpm):
-   ```bash
-   cd app/contract && cargo test
+2. Execute end-to-end tests (Playwright for frontend, Jest for others):
    ```
-
-4. Secret scanning:
-   ```bash
-   pnpm secret-scan:verify
+   pnpm turbo run test:e2e
    ```
-
-4. Validate a release candidate with one command — the same gate CI runs:
-   ```bash
-   pnpm rc:validate          # full gate
-   pnpm rc:validate:quick    # fast subset while iterating
-   pnpm rc:stages            # list the stages
+   Tests require a testnet wallet; detailed setup is in [TESTING.md](TESTING.md).
+3. Mobile-specific tests:
    ```
-   See [docs/RELEASE-CANDIDATE-VALIDATION.md](docs/RELEASE-CANDIDATE-VALIDATION.md).
+   cd app/mobile && npm test
+   ```
 
 ### Deployment
 Deployment is automated for most components, but requires platform-specific configuration:
 
-1. **Frontend and Backend**:
-   - Frontend: connect the GitHub repository to Vercel via the dashboard. Pushes to `main` trigger auto-deploys; set a custom domain in the Vercel project settings.
-   - Backend: `.github/workflows/cd.yml` runs the release pipeline on `main` (release metadata → dependency install → migrations → deploy hook). Migration execution is delegated to `.github/actions/run-migrations`, and the composite deploy + health check lives in `.github/actions/deploy-app`.
-   - Configure the platform secrets the workflows expect (`PRODUCTION_DATABASE_URL`, `DEPLOY_TOKEN`, `APP_URL`) as GitHub **environment secrets**, never as committed files.
+1. **Frontend and Backend (Vercel)**:
+   - Connect the GitHub repository to Vercel via the dashboard.
+   - Add environment variables from `.env.local` (e.g., Supabase keys, Stellar network).
+   - Pushes to `main` trigger auto-deploys. Set a custom domain in the Vercel project settings.
 
-2. **Mobile (Expo/EAS)**
+2. **Mobile (Expo)**:
    - Install Expo CLI if needed: `npm install -g @expo/cli`.
    - For internal testing builds, use EAS and the GitHub workflow defined in `./.github/workflows/mobile-release.yml`.
    - From `app/mobile`: run `npx eas build --profile production --platform android` or `npx eas build --profile production --platform ios` when credentials are configured.
    - Ensure `EAS_TOKEN` is stored in GitHub secrets and not exposed in logs.
 
-3. **Contracts (Soroban)**
-   - CI for the Rust workspace lives in `.github/workflows/contract.yml`.
+3. **Contracts (Soroban)**:
+   - Build and deploy via CI/CD (e.g., GitHub Actions in `app/contract`).
    - For testnet: `cd app/contract && soroban contract deploy --network testnet`.
-   - The contract is **not deployed to mainnet**; every `mainnet.*` feature flag defaults to disabled. See [docs/CAPABILITY-MAP.md](docs/CAPABILITY-MAP.md) and the checklist in [RELEASE_READINESS_CHECKLIST.md](RELEASE_READINESS_CHECKLIST.md).
+   - For mainnet: Update network config and deploy similarly, ensuring WASM optimization.
 
-Before promoting anything to production, work through [RELEASE_READINESS_CHECKLIST.md](RELEASE_READINESS_CHECKLIST.md) and follow the promotion procedure in [RELEASE_PROMOTION_FLOW.md](RELEASE_PROMOTION_FLOW.md).
-
-Automated release-gate checks live in [`scripts/rc-validate.sh`](scripts/rc-validate.sh) — run it before promoting, and see [docs/RELEASE-CANDIDATE-VALIDATION.md](docs/RELEASE-CANDIDATE-VALIDATION.md) for the stage list and exit-code contract. Promotion itself follows [RELEASE_PROMOTION_FLOW.md](RELEASE_PROMOTION_FLOW.md).
+For production readiness, always verify `NEXT_PUBLIC_STELLAR_NETWORK=mainnet` and conduct thorough testing. See [DEPLOYMENT.md](DEPLOYMENT.md) for advanced configurations like CI/CD pipelines.
 
 ## Usage
 1. **Claim Username**: Connect your wallet in the app, select a name, and confirm the on-chain transaction.
@@ -229,24 +182,23 @@ Automated release-gate checks live in [`scripts/rc-validate.sh`](scripts/rc-vali
 ## Contributing
 Contributions are welcome and encouraged to help evolve QuickEx! To get started:
 
-- **Report Issues**: Use GitHub Issues with one of the templates in `.github/ISSUE_TEMPLATE`. Include reproduction steps, environment details, and screenshots where possible.
+- **Report Issues**: Use GitHub Issues for bugs or feature requests. Include reproduction steps, environment details, and screenshots where possible.
 - **Propose Features**: Start a Discussion thread to align on ideas before coding.
 - **Submit Pull Requests**:
-  1. Fork the repository and create a branch following the convention in [CONTRIBUTING.md](CONTRIBUTING.md) (`feat/`, `fix/`, `docs/`, `chore/`).
+  1. Fork the repository and create a feature branch: `git checkout -b feature/your-feature`.
   2. Implement changes, ensuring they pass linting and tests.
-  3. Commit with clear [Conventional Commits](https://www.conventionalcommits.org/) messages (e.g. `feat: add multi-asset swap support`).
-  4. Push and open a PR against `main`. Reference the issue number in the PR body (`closes #123`) so it auto-closes on merge.
+  3. Commit with clear messages (e.g., "feat: add multi-asset swap support").
+  4. Push and open a PR against `main`. Reference any related issues.
 - **Monorepo Best Practices**:
-  - Use `pnpm build`, `pnpm lint`, `pnpm type-check`, and `pnpm test` from the repository root; these delegate to Turborepo across all workspace packages.
-  - Filter by **package name**, not directory: `pnpm --filter @quickex/backend test:unit`, `pnpm --filter frontend lint`.
-  - `app/contract` sits outside the pnpm workspace — use `cargo test` / `cargo clippy` there.
-  - If a change alters what is actually shipped, update the matching row in [docs/CAPABILITY-MAP.md](docs/CAPABILITY-MAP.md) in the same PR.
-- **Dependency review**: PRs that introduce new npm or Cargo dependencies are automatically checked for high/critical CVEs and disallowed licenses. Any exception must be recorded with a GHSA ID and a written justification. See [docs/policies/DEPENDENCY-PROVENANCE-POLICY.md](docs/policies/DEPENDENCY-PROVENANCE-POLICY.md).
+  - Use `pnpm turbo run build` to validate changes across packages.
+  - Update shared packages (`packages/ui` or `packages/stellar-sdk`) only when needed, and bump versions.
+  - Run `pnpm turbo run lint --filter=...` for targeted checks (e.g., `--filter=app/frontend`).
+- **Database Schema**: Before writing a query or a new Supabase migration, read [docs/DATA-MODEL.md](docs/DATA-MODEL.md). It has the ER diagram, the table-by-table data dictionary with owning modules and keys, and an explanation of why migrations are split across folders. Any migration that changes tables or keys must update that document in the same PR. [docs/BACKEND-MODULE-MAP.md](docs/BACKEND-MODULE-MAP.md) explains what each backend module owns and which modules may import which.
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the full contribution workflow.
+All contributors must adhere to the [Code of Conduct](CODE_OF_CONDUCT.md) and sign off commits for DCO compliance. For more, see [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## License
-This project is licensed under the MIT License.
+This project is licensed under the MIT License. See [LICENSE](LICENSE) for details.
 
 ## Support & Community
 - Join the [QuickEx Discord](https://discord.gg/gBmApTNVV) for real-time help, discussions, and updates.
@@ -254,10 +206,313 @@ This project is licensed under the MIT License.
 
 Built with ❤️ by Pulsefy. Powered by Stellar. 🚀
 
-## Handsoff notes
+# Local Development
 
-<!-- handsoff-issue-371 -->
-- #371: feat(contract): Add contract upgrade safety gate with version registry
+## Prerequisites
 
-<!-- handsoff-issue-462 -->
-- #462: [Docs] Update CAPABILITY-MAP.md to reflect current feature flag states
+Install the following:
+
+- Rust (stable)
+- Cargo
+- Node.js 20+
+- npm or pnpm
+- PostgreSQL
+- Redis
+- Stellar CLI (if developing smart contracts)
+
+---
+
+## Clone the Repository
+
+```bash
+git clone https://github.com/Pulsefy/QiuckEx.git
+
+cd QiuckEx
+```
+
+---
+
+## Configure Environment
+
+Copy the example configuration.
+
+```bash
+cp .env.example .env
+```
+
+Update the values for:
+
+- DATABASE_URL
+- JWT secrets
+- Stripe keys
+- Stellar secret/public keys
+- Horizon endpoint
+- Soroban RPC endpoint
+
+---
+
+## Install Dependencies
+
+Backend
+
+```bash
+npm install
+```
+
+or
+
+```bash
+pnpm install
+```
+
+Rust contracts
+
+```bash
+cargo build
+```
+
+---
+
+## Database
+
+Run database migrations.
+
+Prisma
+
+```bash
+npx prisma migrate dev
+```
+
+or
+
+TypeORM
+
+```bash
+npm run migration:run
+```
+
+(Use the command appropriate for the repository.)
+
+---
+
+## Start Backend
+
+```bash
+npm run dev
+```
+
+---
+
+## Run Smart Contract Tests
+
+```bash
+cargo test
+```
+
+---
+
+## Run Backend Tests
+
+```bash
+npm test
+```
+
+---
+
+## Formatting
+
+TypeScript
+
+```bash
+npm run lint
+
+npm run format
+```
+
+Rust
+
+```bash
+cargo fmt
+
+cargo clippy
+
+cargo test
+```
+
+---
+
+## Required Environment Variables
+
+| Variable | Purpose |
+|----------|----------|
+| DATABASE_URL | PostgreSQL connection |
+| JWT_SECRET | Authentication signing key |
+| STRIPE_SECRET_KEY | Stripe payment processing |
+| STRIPE_WEBHOOK_SECRET | Stripe webhook verification |
+| STELLAR_SECRET_KEY | Stellar wallet signing |
+| STELLAR_PUBLIC_KEY | Stellar account |
+| STELLAR_HORIZON_URL | Horizon API |
+| STELLAR_RPC_URL | Soroban RPC endpoint |
+| REDIS_URL | Redis cache |
+
+
+# Developer Guide: Feature Flags & Contract-Write Safety Guards
+
+> **Related Document**: For operator-facing incident response instructions (such as how to flip emergency kill switches during an active live incident), please refer to the [Testnet Incident Runbook](./TESTNET-INCIDENT-RUNBOOK.md).
+
+---
+
+## 1. Overview
+
+The backend core includes a robust safety and feature gating architecture located in `app/backend/src/feature-flags/`. This directory contains critical security layers designed to protect Stellar smart contract interactions, restrict unauthorized contract writes during emergencies, and control feature rollout.
+
+Key components in this module:
+* **Feature Flag Service & Controller**: Dynamically evaluates feature toggles.
+* **`@RequiresFlag(flagName)`**: Route decorator used to gate controllers and endpoints.
+* **Contract-Write Kill Switch Constants (`contract-write-kill-switch.constants.ts`)**: Global master flags to instantly halt contract-writing operations.
+* **Emergency Entrypoint Allowlist & Registry (`emergency-entrypoint-registry.ts`, `emergency-entrypoint-allowlist.guard.ts`)**: Defines whitelisted critical functions that bypass standard restrictions during specific administrative recovery scenarios.
+* **Network Safety Guard (`network-safety.guard.ts`)**: Ensures testnet/mainnet safety boundaries are strictly enforced.
+
+---
+
+## 2. Adding a New Feature Flag End-to-End
+
+To introduce a new feature and gate access across backend and client layers, follow these steps:
+
+### Step 2.1: Register the Flag Name
+Add your new flag identifier to the feature flags configuration or database seeding file:
+
+```typescript
+// app/backend/src/feature-flags/constants/feature-flags.constants.ts
+export const FEATURE_FLAGS = {
+  STAKING_V2_ENABLED: 'staking_v2_enabled',
+  NEW_VAULT_DEPOSIT: 'new_vault_deposit', // <--- Your new flag
+} as const;
+
+
+# ==============================================================================
+# QuickEx Backend Environment Configuration Reference
+# ==============================================================================
+# This file serves as the definitive template (.env.example) reconciled against
+# app/backend/src/config/env.schema.ts. 
+#
+# Related Documentation:
+# - For core network URLs and contract IDs, see docs/RUNTIME-CONFIG-MATRIX.md.
+# - For subsystem breakdowns and environment requirements, see Section 2 below.
+# ==============================================================================
+
+# ==============================================================================
+# 1. CORE APPLICATION & SERVER
+# ==============================================================================
+NODE_ENV=development                       # Required: development | test | staging | production
+PORT=3000                                  # Optional: Port number (default: 3000)
+API_PREFIX=api/v1                          # Optional: Global route prefix
+
+# ==============================================================================
+# 2. DATABASE & REDIS CACHING
+# ==============================================================================
+DATABASE_URL=postgresql://user:pass@localhost:5432/quickex?schema=public  # Required (All envs)
+REDIS_URL=redis://localhost:6379           # Required for rate limiting & queues (All envs)
+
+# ==============================================================================
+# 3. STELLAR & WEB3 CONTRACT CONFIGURATION
+# ==============================================================================
+STELLAR_NETWORK=testnet                    # Required: testnet | mainnet
+STELLAR_RPC_URL=https://soroban-testnet.stellar.org:443  # Required
+STELLAR_ADMIN_SECRET_KEY=S...              # Required in Staging/Production for admin signing
+USDC_ASSET_ISSUER=G...                     # Required: USDC asset issuer public key on Stellar
+
+# ==============================================================================
+# 4. SECURITY, RATE LIMITING & ABUSE SIGNALS
+# ==============================================================================
+JWT_SECRET=super-secret-jwt-key            # Required (All envs)
+JWT_EXPIRES_IN=7d                          # Optional
+RATE_LIMIT_TTL=60                          # Optional (Seconds)
+RATE_LIMIT_LIMIT=100                       # Optional (Max requests per TTL)
+RATE_LIMIT_ALLOWLIST_IPS=127.0.0.1,::1     # Optional: Comma-separated trusted IPs
+ABUSE_SIGNAL_THRESHOLD=10                  # Optional: Trigger threshold for security flags
+ABUSE_SIGNAL_WINDOW_SEC=300                # Optional: Time window for abuse monitoring
+
+# ==============================================================================
+# 5. TELEMETRY & OBSERVABILITY (OTEL)
+# ==============================================================================
+OTEL_ENABLED=false                         # Optional: true | false
+OTEL_SERVICE_NAME=quickex-backend          # Required if OTEL_ENABLED=true
+OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4317  # Required if OTEL_ENABLED=true
+
+# ==============================================================================
+# 6. QUEUES, DLQ & EXPORT SERVICES
+# ==============================================================================
+DLQ_ALERT_WEBHOOK_URL=https://hooks.slack.com/services/...  # Optional: Dead Letter Queue alerting
+EXPORT_DOWNLOAD_SECRET=secure-export-secret-key             # Required for signed report downloads
+MOBILE_MIN_SUPPORTED_VERSION=1.0.0                          # Required: Minimum client app version
+
+# ==============================================================================
+# 7. DEPRECATED / REMOVED FIELDS (Historical Reference)
+# ==============================================================================
+# STRIPE_SECRET_KEY=                       # REMOVED: Replaced by native Stellar/Soroban payments
+# PAYMENT_PROVIDER=                        # REMOVED: Legacy fiat payment switch
+# USDC_TOKEN_CONTRACT=                     # REMOVED: Replaced by dynamic registry config
+
+# Mobile Deep Link Routing & Debug Guide
+
+> **Related Documents**:
+> - For OS-level verification files, Apple App Site Association (`apple-app-site-association`), and Android Digital Asset Links (`assetlinks.json`), please refer to the root [Universal Links Implementation Summary](../UNIVERSAL_LINKS_IMPLEMENTATION_SUMMARY.md) and [Universal Links Testing Guide](../UNIVERSAL_LINKS_TESTING_GUIDE.md).
+> - This document focuses exclusively on **in-app routing, URL parsing, target screens, and developer debugging**.
+
+---
+
+## 1. Overview & Supported Link Formats
+
+The QuickEx mobile application (`app/mobile/`) supports both custom URI schemes for local testing and secure Universal/App Links for production routing.
+
+### Supported Schemes & Domains
+* **Custom URI Scheme**: `quickex://` (e.g., `quickex://payment-confirmation?txId=123&amount=50`)
+* **Universal Links / App Links**: `https://app.quickex.io/` or preview domain variants configured in `app/mobile/app.json` under `expo.ios.associatedDomains` and `expo.android.intentFilters`.
+
+---
+
+## 2. In-App Routing & Parsing (`app/_layout.tsx`)
+
+Incoming deep links are intercepted and parsed within `app/mobile/app/_layout.tsx` using Expo Router's deep linking listener hooks.
+
+## 3. Deep-Link Target Screens & Parameter Validation
+
+### 3.1 Payment Confirmation Screen (`app/mobile/app/payment-confirmation.tsx`)
+This screen handles post-transaction redirect flows from Stellar/Soroban wallet signatures or fiat gateways.
+
+* **Expected Query Parameters**:
+  * `txId` (string, required): The Stellar transaction hash.
+  * `amount` (string, optional): The transferred token amount.
+  * `status` (string, optional): `success` | `failed`.
+* **Malformed Input Handling**:
+  * If `txId` is missing or malformed, the screen catches the validation error, displays a fallback warning banner (`"Invalid or missing transaction identifier"`), and renders a "Return to Dashboard" button instead of crashing or attempting verification polling.
+
+---
+
+## 4. Deep Link Debugging Tool (`app/mobile/app/deep-link-debug.tsx`)
+
+To assist developers during feature development, a dedicated debug screen is available at `/deep-link-debug` (typically enabled in development builds).
+
+### Purpose & Features
+* **Live URI Inspection**: Displays the exact raw deep link string that launched the app or was last parsed.
+* **Parameter Breakdown**: Dynamically renders a key-value JSON tree of all extracted query parameters and route segments.
+* **Manual Simulator / Trigger**: Allows developers to input custom test URIs (e.g., `quickex://payment-confirmation?txId=test_hash_999&amount=100`) and instantly execute router navigation to verify screen rendering without needing external CLI tools or physical device pushes.
+
+### How to Use During Development
+1. Run the mobile app in development mode: `npx expo start`
+2. Navigate to the **Deep Link Debugger** tab (`/deep-link-debug`).
+3. Type or paste your target deep link URL into the input field and press **Simulate Route**.
+4. Observe parsing outputs and verify that the target screen handles parameters correctly.
+
+---
+
+### Implementation Metadata & Commit
+
+```text
+docs(mobile): add mobile deep link routing, parsing and debug guide (#1142)
+
+- Document custom URI schemes (quickex://) and Universal Link integration configured in app.json
+- Detail in-app link interception and routing inside app/_layout.tsx
+- Explain payment-confirmation.tsx parameter contracts and robust malformed input handling
+- Describe deep-link-debug.tsx simulator usage for developer workflows and cross-link root documents

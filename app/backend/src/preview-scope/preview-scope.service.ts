@@ -10,6 +10,7 @@ import {
   PREVIEW_SCOPE_ERROR_CODES,
   logPreviewScopeEvent,
 } from './preview-scope.types';
+import { DistributedCronLock } from '../common/locks';
 
 /**
  * Preview scopes are the data-isolation boundary for contributor previews.
@@ -258,6 +259,7 @@ export class PreviewScopeService {
   }
 
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
+  @DistributedCronLock({ windowMs: 86400000 })
   async cleanupExpiredScopes(): Promise<void> {
     const startedAt = Date.now();
     this.logger.log('Running expired preview scope cleanup...');

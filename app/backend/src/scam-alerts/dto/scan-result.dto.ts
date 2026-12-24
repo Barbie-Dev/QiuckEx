@@ -77,4 +77,31 @@ export class ScanResultDto {
 		example: 0,
 	})
 	lowCount: number;
+
+	@ApiProperty({
+		description: "Version of the scam rule set that produced this result",
+		example: "2026.12.1",
+	})
+	ruleVersion: string;
+
+	@ApiProperty({
+		description: "Distinct rule ids behind the returned alerts",
+		enum: ScamAlertType,
+		isArray: true,
+		example: [ScamAlertType.MISSING_MEMO],
+	})
+	matchedRuleIds: ScamAlertType[];
+
+	@ApiProperty({
+		description: "Highest per-severity confidence among the alerts (0-100)",
+		example: 60,
+	})
+	confidenceScore: number;
+
+	@ApiProperty({
+		description: "Allowlist override that suppressed alerts for this recipient, or null",
+		nullable: true,
+		example: null,
+	})
+	overrideId: string | null;
 }

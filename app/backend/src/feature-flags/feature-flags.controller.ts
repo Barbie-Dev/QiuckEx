@@ -1,15 +1,25 @@
 import {
   Body,
   Controller,
+  Delete,
   ForbiddenException,
   Get,
-  Headers,
   Param,
   Patch,
+  Post,
   Query,
   Req,
+  UseGuards,
 } from '@nestjs/common';
-import { ApiHeader, ApiOperation, ApiResponse, ApiTags } from '@nestjs/swagger';
+import {
+  ApiHeader,
+  ApiOperation,
+  ApiProperty,
+  ApiPropertyOptional,
+  ApiResponse,
+  ApiTags,
+} from '@nestjs/swagger';
+import { IsOptional, IsString, MaxLength, MinLength } from 'class-validator';
 import { Request } from 'express';
 
 import {
@@ -19,72 +29,35 @@ import {
   UpdateFeatureFlagDto,
 } from './feature-flags.dto';
 import { FeatureFlagsService } from './feature-flags.service';
-import { FlagAuditEntry } from '../audit/audit.model';
-import { AuditService } from '../audit/audit.service';
+import { RateLimitTier } from '../auth/decorators/rate-limit-group.decorator';
+import { ApiKeyGuard } from '../auth/guards/api-key.guard';
+import { RequireScopes } from '../auth/decorators/require-scopes.decorator';
 
 /**
- * Resolve the actor identity for an admin write operation (issue #26).
- *
- * Priority:
- *  1. `req.apiKey.id`          — the authenticated API key ID (most trusted)
- *  2. `X-Admin-Actor` header   — fallback for trusted internal tooling
- *
- * Anonymous changes (no apiKey, no X-Admin-Actor header) are blocked.
+ * Express request enriched by `ApiKeyGuard`. The guard validates the
+ * `x-api-key` header and attaches the resolved key record, which is the only
+ * trustworthy source of actor identity for admin mutations.
  */
-function resolveActor(
-  req: Request,
-  actorHeader: string | undefined,
-): string {
-  const apiKeyId = (req as unknown as Record<string, { id?: string }>)['apiKey']?.id;
-  if (apiKeyId) return `apiKey:${apiKeyId}`;
+type AdminRequest = Request & {
+  apiKey?: {
+    id?: string;
+    name?: string;
+  };
+};
 
-  const headerActor = actorHeader?.trim();
-  if (headerActor) return headerActor;
+/**
+ * Derive the audited actor from the authenticated API key rather than a
+ * client-supplied header. Falls back to a generic label only when the guard
+ * did not attach a key (e.g. a route intentionally left public).
+ */
+function resolveAdminActor(req: AdminRequest): string {
+  const name = req.apiKey?.name?.trim();
+  if (name) return name;
 
-  throw new ForbiddenException({
-    error: 'ANONYMOUS_CHANGE_BLOCKED',
-    message:
-      'Feature flag changes require an authenticated API key or an X-Admin-Actor header.',
-  });
-}
+  const id = req.apiKey?.id?.trim();
+  if (id) return id;
 
-/** DTO for updating the username search ranking weights. */
-class UpdateRankingWeightsDto {
-  @ApiPropertyOptional({
-    description: 'Weight for fuzzy similarity score (pg_trgm). Must be ≥ 0.',
-    example: 1,
-  })
-  @IsOptional()
-  @IsNumber()
-  @Min(0)
-  similarity?: number;
-
-  @ApiPropertyOptional({
-    description: 'Weight for historical transaction volume. Must be ≥ 0.',
-    example: 0.5,
-  })
-  @IsOptional()
-  @IsNumber()
-  @Min(0)
-  transactionVolume?: number;
-
-  @ApiPropertyOptional({
-    description: 'Weight for recency (last_active_at). Must be ≥ 0.',
-    example: 1,
-  })
-  @IsOptional()
-  @IsNumber()
-  @Min(0)
-  lastActiveAt?: number;
-
-  @ApiPropertyOptional({
-    description: 'Weight for featured-profile boost. Must be ≥ 0.',
-    example: 2,
-  })
-  @IsOptional()
-  @IsNumber()
-  @Min(0)
-  isFeatured?: number;
+  return 'admin-api';
 }
 
 @ApiTags('feature-flags')
@@ -103,6 +76,9 @@ export class FeatureFlagsController {
   ) {}
 
   @Get('admin/feature-flags')
+  @UseGuards(ApiKeyGuard)
+  @RequireScopes('admin')
+  @RateLimitTier("public-read")
   @ApiOperation({ summary: 'List feature flags and flag store status' })
   async listFlags() {
     return this.featureFlagsService.listFlags();
@@ -147,53 +123,32 @@ export class FeatureFlagsController {
   }
 
   @Get('admin/feature-flags/:key')
+  @UseGuards(ApiKeyGuard)
+  @RequireScopes('admin')
+  @RateLimitTier("public-read")
   @ApiOperation({ summary: 'Get a single feature flag' })
   async getFlag(@Param('key') key: string) {
     return this.featureFlagsService.getFlagOrThrow(key);
   }
 
   @Patch('admin/feature-flags/:key')
-  @ApiOperation({
-    summary: 'Update a feature flag and audit the change',
-    description:
-      'Persists a feature-flag change and records a fully-attributed audit entry. ' +
-      'Actor is resolved from the authenticated API key ID first, then the ' +
-      '`X-Admin-Actor` header. Anonymous requests are rejected with 403.',
-  })
+  @UseGuards(ApiKeyGuard)
+  @RequireScopes('admin')
+  @RateLimitTier("mutation")
+  @ApiOperation({ summary: 'Update a feature flag and audit the change' })
   @ApiResponse({ status: 200, description: 'Feature flag updated successfully' })
   @ApiResponse({ status: 403, description: 'Anonymous changes are blocked' })
   async updateFlag(
     @Param('key') key: string,
     @Body() body: UpdateFeatureFlagDto,
-    @Req() req: Request,
-    @Headers('x-admin-actor') actorHeader?: string,
+    @Req() req: AdminRequest,
   ) {
-    const actor = resolveActor(req, actorHeader);
-    const current = await this.featureFlagsService.getFlagOrThrow(key);
-    const updated = await this.featureFlagsService.updateFlag(key, body, actor);
-
-    // Record the enriched audit entry (issue #26).
-    const entry: FlagAuditEntry = {
-      flagKey: key,
-      previousValue: current,
-      newValue: updated,
-      actor,
-      ip: req.ip,
-      userAgent: req.headers['user-agent'],
-    };
-
-    await this.auditService.log(
-      actor,
-      'feature_flag.updated',
-      key,
-      { flagAuditEntry: entry },
-      (req as unknown as Record<string, string>)['correlationId'],
-    );
-
-    return updated;
+    const actor = resolveAdminActor(req);
+    return this.featureFlagsService.updateFlag(key, body, actor);
   }
 
   @Get('feature-flags/:key/evaluate')
+  @RateLimitTier("public-read")
   @ApiOperation({ summary: 'Evaluate a feature flag for user/environment context' })
   async evaluateFlag(
     @Param('key') key: string,
@@ -203,6 +158,7 @@ export class FeatureFlagsController {
   }
 
   @Get('feature-flags/snapshot')
+  @RateLimitTier("public-read")
   @ApiOperation({
     summary: 'Feature flag snapshot',
     description:

@@ -1,6 +1,5 @@
 import { StrKey } from "@stellar/stellar-base";
 import * as Clipboard from "expo-clipboard";
-import Constants from "expo-constants";
 import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -18,13 +17,9 @@ import {
 import { SafeAreaView } from "react-native-safe-area-context";
 
 import { QRPreviewModal } from "../components/QRPreviewModal";
+import { API_URL } from "../src/config/build";
 import { useTheme } from "../src/theme/ThemeContext";
 import { useNetworkStatus } from "../hooks/use-network-status";
-
-const API_BASE_URL =
-  (Constants.expoConfig?.extra?.apiUrl as string | undefined) ??
-  process.env["EXPO_PUBLIC_API_URL"] ??
-  "http://localhost:4000";
 
 type VerifiedAsset = {
   code: string;
@@ -65,13 +60,17 @@ export default function LinkGeneratorScreen() {
   const [canonicalData, setCanonicalData] = useState<string | null>(null);
 
   const [qrModalVisible, setQrModalVisible] = useState(false);
+  const generationGuardRef = useRef(createSubmissionGuard<string>());
+  const submissionScopeRef = useRef(
+    `mobile-${Math.random().toString(36).slice(2)}`,
+  );
 
   useEffect(() => {
     let cancelled = false;
     (async () => {
       setAssetsLoading(true);
       try {
-        const res = await fetch(`${API_BASE_URL}/stellar/verified-assets`);
+        const res = await fetch(`${API_URL}/stellar/verified-assets`);
         if (!res.ok) throw new Error("HTTP " + res.status);
         const json = await res.json();
         if (!cancelled) {
@@ -142,6 +141,21 @@ export default function LinkGeneratorScreen() {
 
   const { isConnected } = useNetworkStatus();
 
+  const submissionKey = useMemo(
+    () =>
+      createSubmissionKey(
+        {
+          amount: Number(form.amount),
+          asset: recipientAssetCode,
+          destination: form.destination,
+          memo: form.memo,
+          acceptedAssets: merchantAcceptedAssets ?? [],
+        },
+        submissionScopeRef.current,
+      ),
+    [form.amount, recipientAssetCode, form.destination, form.memo, merchantAcceptedAssets],
+  );
+
   const handleGenerate = async () => {
     if (isConnected === false) {
       const message = "Offline mode: you cannot generate payment links while offline.";
@@ -156,11 +170,22 @@ export default function LinkGeneratorScreen() {
       return;
     }
 
+    const attempt = generationGuardRef.current.begin(submissionKey);
+    if (attempt.status === "duplicate") return;
+    if (attempt.status === "replay") {
+      setCanonicalData(attempt.value);
+      AccessibilityInfo.announceForAccessibility("Payment link generated successfully");
+      return;
+    }
+
     setLoading(true);
     try {
-      const res = await fetch(`${API_BASE_URL}/links/metadata`, {
+      const res = await fetch(`${API_URL}/links/metadata`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: {
+          "Content-Type": "application/json",
+          "Idempotency-Key": submissionKey,
+        },
         body: JSON.stringify({
           amount: Number(form.amount),
           asset: recipientAssetCode,
@@ -176,11 +201,14 @@ export default function LinkGeneratorScreen() {
       }
 
       const result = json as LinkMetadataSuccess;
-      if (result.success) {
-        setCanonicalData(result.data.canonical);
-        AccessibilityInfo.announceForAccessibility("Payment link generated successfully");
+      if (!result.success) {
+        throw new Error("Generation failed.");
       }
+      attempt.settle({ ok: true, value: result.data.canonical });
+      setCanonicalData(result.data.canonical);
+      AccessibilityInfo.announceForAccessibility("Payment link generated successfully");
     } catch (e: any) {
+      attempt.settle({ ok: false });
       AccessibilityInfo.announceForAccessibility(`Error generating payment link: ${e.message}`);
       Alert.alert("Error", e.message);
     } finally {
