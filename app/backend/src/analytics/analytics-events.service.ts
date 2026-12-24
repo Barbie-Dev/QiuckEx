@@ -1,6 +1,7 @@
 import { Injectable } from '@nestjs/common';
 import { EventEmitter2 } from '@nestjs/event-emitter';
-import { Observable } from 'rxjs';
+import { Observable, takeUntil } from 'rxjs';
+import { drainSignal$ } from '../common/shutdown/shutdown-state';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null;
@@ -11,6 +12,8 @@ export class AnalyticsEventsService {
   constructor(private readonly eventEmitter: EventEmitter2) {}
 
   stream(publicKey: string): Observable<MessageEvent> {
+    // Complete the stream on shutdown so clients reconnect to a healthy instance
+    // and the HTTP server can close without waiting on open SSE connections.
     return new Observable<MessageEvent>((subscriber) => {
       const listener = (eventName: string, payload: unknown) => {
         if (!isRecord(payload)) return;
@@ -37,6 +40,6 @@ export class AnalyticsEventsService {
         this.eventEmitter.offAny(listener);
         clearInterval(heartbeat);
       };
-    });
+    }).pipe(takeUntil(drainSignal$()));
   }
 }

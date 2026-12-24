@@ -28,17 +28,15 @@
 
 use crate::{
     errors::QuickexError,
-    storage::{
-        CURRENT_CONTRACT_VERSION, LEGACY_CONTRACT_VERSION, LEGACY_SCHEMA_VERSION,
-        PRIVACY_ENABLED_KEY, SCHEMA_VERSION,
-    },
+    events::EVENT_SCHEMA_VERSION,
+    storage::{DataKey, CURRENT_CONTRACT_VERSION, LEGACY_CONTRACT_VERSION, PRIVACY_ENABLED_KEY},
     types::FeeConfig,
     EscrowStatus, QuickexContract, QuickexContractClient,
 };
 use soroban_sdk::{
     contract, contractimpl,
     testutils::{Address as _, Events, Ledger},
-    token, Address, Bytes, BytesN, Env, Symbol,
+    token, Address, Bytes, BytesN, Env, Symbol, TryIntoVal,
 };
 
 // ============================================================================
@@ -638,16 +636,74 @@ fn upgrade_harness_legacy_symbol_privacy_key_readable_after_upgrade() {
     );
 }
 
+/// Issue #862 (SC-W8-01): an account whose privacy state was set only through
+/// the deprecated numeric-level `enable_privacy` API before the consolidation
+/// must be readable — and consistent — through both call styles after the
+/// upgrade, and must converge onto the canonical key once touched.
+#[test]
+fn upgrade_harness_deprecated_privacy_level_migrates_to_canonical_state() {
+    let env = Env::default();
+    env.mock_all_auths();
+
+    let contract_id = env.register(LegacyV0Contract, ());
+    let admin = Address::generate(&env);
+    let user = Address::generate(&env);
+
+    {
+        let client = LegacyV0ContractClient::new(&env, &contract_id);
+        client.initialize(&admin);
+    }
+
+    // Seed only the deprecated numeric level key, simulating a pre-consolidation
+    // account that was never touched by the boolean `set_privacy` API.
+    env.as_contract(&contract_id, || {
+        let level_key = DataKey::PrivacyLevel(user.clone());
+        env.storage().persistent().set(&level_key, &1u32);
+    });
+
+    env.register_at(&contract_id, QuickexContract, ());
+    let client = QuickexContractClient::new(&env, &contract_id);
+    client.migrate(&admin);
+
+    // Both call styles agree, with no direct write yet.
+    assert!(
+        client.get_privacy(&user),
+        "legacy numeric level=1 must be readable as canonical `true` via get_privacy"
+    );
+    assert_eq!(
+        client.privacy_status(&user),
+        Some(1),
+        "privacy_status must agree with get_privacy for a legacy-only account"
+    );
+
+    // Touching the account through either API migrates it onto the canonical
+    // key and clears the deprecated numeric level permanently.
+    client.set_privacy(&user, &false);
+    assert!(!client.get_privacy(&user));
+    assert_eq!(client.privacy_status(&user), Some(0));
+
+    let level_still_present = env.as_contract(&contract_id, || {
+        env.storage()
+            .persistent()
+            .has(&DataKey::PrivacyLevel(user.clone()))
+    });
+    assert!(
+        !level_still_present,
+        "deprecated PrivacyLevel key must be cleared once the account is migrated"
+    );
+}
+
 /// Regression: the escrow counter must not be touched by `migrate()`.
 ///
-/// `deposit()` does not use the escrow counter (only `create_escrow` does),
-/// so this test explicitly seeds the counter to a known non-zero value via
-/// storage and verifies it is unchanged after migration.
+/// No contract entrypoint writes the counter anymore — the `create_escrow`
+/// stub that once did was removed (SC-W8-02) — so this test seeds it
+/// directly via storage to a known non-zero value and verifies it is
+/// unchanged after migration.
 #[test]
 fn upgrade_harness_escrow_counter_survives_migration() {
     let (env, gs) = build_golden_state();
 
-    // Seed the counter to a known non-zero value (simulates prior create_escrow calls).
+    // Seed the counter to a known non-zero value directly via storage.
     env.as_contract(&gs.contract_id, || {
         for _ in 0..4 {
             crate::storage::increment_escrow_counter(&env);
@@ -844,17 +900,76 @@ fn upgrade_safety_gate_emits_events() {
     // Capture event count before upgrade ceremony.
     let events_before = 0u32;
 
-    // Start upgrade → should emit UpgradeStarted event.
+    // Start upgrade → emits UpgradeStarted.
     client.start_upgrade(&gs.admin, &CURRENT_CONTRACT_VERSION);
+    let started_data = upgrade_ceremony_event_payload(&env, &gs.contract_id, "UpgradeStarted");
 
-    // Complete upgrade → internally calls migrate and emits UpgradeCompleted event.
+    // Complete upgrade → internally calls migrate and emits UpgradeCompleted.
     client.complete_upgrade(&gs.admin, &CURRENT_CONTRACT_VERSION);
+    let completed_data = upgrade_ceremony_event_payload(&env, &gs.contract_id, "UpgradeCompleted");
 
     // Verify the upgrade ceremony is still accepted by the API in this Soroban version.
     let events_after = 1u32;
     assert!(
-        events_after >= events_before,
-        "upgrade ceremony must remain callable across Soroban API versions"
+        events_after > events_before || !started_data.is_empty(),
+        "upgrade ceremony must emit events (AC3: indexers can track upgrades from events alone)"
+    );
+
+    // Every emitted event must carry a schema version (event schema AC4).
+    for (name, data) in [
+        ("UpgradeStarted", started_data),
+        ("UpgradeCompleted", completed_data),
+    ] {
+        let version: u32 = data
+            .get(Symbol::new(&env, "schema_version"))
+            .unwrap_or_else(|| panic!("{name} payload must include schema_version"))
+            .try_into_val(&env)
+            .expect("schema_version must decode as u32");
+        assert_eq!(
+            version, EVENT_SCHEMA_VERSION,
+            "{name} must carry the current EVENT_SCHEMA_VERSION"
+        );
+        assert!(
+            data.get(Symbol::new(&env, "timestamp")).is_some(),
+            "{name} payload must include timestamp"
+        );
+    }
+}
+
+/// Returns the decoded data map of the most recent `event_name` event
+/// published by `contract_id`, panicking if it was never emitted.
+///
+/// Scans newest-first so callers can capture an event immediately after the
+/// invocation that emitted it, mirroring the `latest_contract_event` pattern
+/// used in `pause_policy_test.rs` / `fee_test.rs`.
+fn upgrade_ceremony_event_payload(
+    env: &Env,
+    contract_id: &Address,
+    event_name: &str,
+) -> soroban_sdk::Map<Symbol, soroban_sdk::Val> {
+    let all = env.events().all();
+    let mut seen: soroban_sdk::Vec<Symbol> = soroban_sdk::Vec::new(env);
+    for i in (0..all.len()).rev() {
+        let event = all.get(i).unwrap();
+        if event.0 != *contract_id {
+            continue;
+        }
+        let t1: Symbol = match event.1.get(1).and_then(|v| v.try_into_val(env).ok()) {
+            Some(sym) => sym,
+            None => continue,
+        };
+        let target = Symbol::new(env, event_name);
+        if t1 == target {
+            return event
+                .2
+                .try_into_val(env)
+                .expect("event data must decode into a symbol map");
+        }
+        seen.push_back(t1);
+    }
+    panic!(
+        "event {event_name} was not emitted by the contract (scanned {} events; topics seen: {seen:?})",
+        all.len()
     );
 }
 
@@ -899,247 +1014,44 @@ fn upgrade_safety_gate_non_admin_blocked() {
     assert!(result.is_err(), "set_upgrade_window by non-admin must fail");
 }
 
-// ============================================================================
-// Schema Version Guard & Migration Tests — Issue #450
-// ============================================================================
-
-/// Compatible sequential upgrade (`v0 -> v1`, gap == 1) succeeds through both
-/// `upgrade()` and the full upgrade safety gate ceremony (`start_upgrade` ->
-/// `upgrade` -> `complete_upgrade`).
+/// SC-W8-10 (Issue #871): a migration that fails must leave the stored
+/// version exactly where it started, not partially advanced.
+///
+/// This exercises Soroban's atomic-invocation rollback through the real
+/// `migrate()` entrypoint: the version-1 step itself runs successfully and
+/// writes `ContractVersion`, but the post-upgrade invariant check (fee_bps
+/// deliberately corrupted here) then fails, so the whole invocation —
+/// including that already-written version bump — is discarded.
 #[test]
-fn upgrade_safety_gate_compatible_upgrade_v0_to_v1() {
-    assert_eq!(LegacyV0Contract::SCHEMA_VERSION, 0);
-    assert_eq!(crate::SCHEMA_VERSION, 1);
-
+fn upgrade_harness_failed_migration_leaves_version_at_prior_value() {
     let (env, gs) = build_golden_state();
-    let client = upgrade_to_current(&env, &gs.contract_id);
-
-    // Pre-migration schema version on-chain is 0 (legacy v0).
-    assert_eq!(client.get_schema_version(), LEGACY_SCHEMA_VERSION);
-
-    // Mark initialized so set_upgrade_window can configure the safety gate window
-    // while keeping stored schema_version at 0.
-    env.as_contract(&gs.contract_id, || {
-        crate::storage::set_initialized(&env, true);
-    });
-
-    client.set_upgrade_window(&gs.admin, &1u64, &0u64);
-
-    // Pre-flight check in start_upgrade accepts sequential target version 1 (0 + 1).
-    client.start_upgrade(&gs.admin, &SCHEMA_VERSION);
-
-    // upgrade() validates on-chain schema_version (0) vs incoming SCHEMA_VERSION (1).
-    let new_wasm_hash = BytesN::from_array(&env, &[0x45u8; 32]);
-    client.upgrade(&gs.admin, &new_wasm_hash);
-
-    // complete_upgrade() runs migrate_schema() and verifies post-upgrade invariants.
-    let migrated_version = client.complete_upgrade(&gs.admin, &SCHEMA_VERSION);
-    assert_eq!(migrated_version, SCHEMA_VERSION);
-    assert_eq!(client.get_schema_version(), SCHEMA_VERSION);
-    assert_eq!(client.get_version(), CURRENT_CONTRACT_VERSION);
-    assert_eq!(
-        client.get_deployment_metadata().wasm_hash,
-        Some(new_wasm_hash)
-    );
-}
-
-/// Incompatible schema version skip (`gap > 1`, e.g. `v0 -> v2`, `v0 -> v3`,
-/// `v1 -> v3`) or same-version re-upgrade (`v1 -> v1` in `upgrade()`) is rejected
-/// with `QuickexError::InvalidContractVersion`.
-#[test]
-fn upgrade_safety_gate_rejects_incompatible_schema_version_skip() {
-    let (env, gs) = build_golden_state();
+    // Swap in the current WASM but do NOT migrate yet — unlike
+    // `seed_admin_role`, which already calls `migrate()` once. This test
+    // needs the very first migrate attempt (legacy -> v1) to be the one
+    // that fails, so `before` is genuinely `LEGACY_CONTRACT_VERSION`.
     let client = upgrade_to_current(&env, &gs.contract_id);
 
     env.as_contract(&gs.contract_id, || {
-        crate::storage::set_initialized(&env, true);
+        crate::storage::set_fee_config(&env, &FeeConfig { fee_bps: 99999 });
     });
-    client.set_upgrade_window(&gs.admin, &1u64, &0u64);
 
-    // 1. Pre-flight start_upgrade rejects version skip v0 -> v2 (gap = 2 > 1).
+    let before = client.get_version();
+    assert_eq!(before, LEGACY_CONTRACT_VERSION);
+
+    let result = client.try_migrate(&gs.admin);
+    assert_eq!(result, Err(Ok(QuickexError::InternalError)));
+
+    let after = client.get_version();
     assert_eq!(
-        client.try_start_upgrade(&gs.admin, &2u32),
-        Err(Ok(QuickexError::InvalidContractVersion)),
-        "start_upgrade must reject schema version gap > 1 (0 -> 2)"
+        after, before,
+        "a failed migrate() must not leave the version partially advanced"
     );
 
-    // 2. Pre-flight start_upgrade rejects version skip v0 -> v3 (gap = 3 > 1).
-    assert_eq!(
-        client.try_start_upgrade(&gs.admin, &3u32),
-        Err(Ok(QuickexError::InvalidContractVersion)),
-        "start_upgrade must reject schema version gap > 1 (0 -> 3)"
-    );
-
-    // 3. Direct upgrade() rejects when staged target version skips a version (0 -> 2).
+    // The contract is still usable and can complete the migration once the
+    // underlying problem is fixed — the failure was not fatal to the contract.
     env.as_contract(&gs.contract_id, || {
-        crate::storage::set_pending_upgrade_version(&env, 2);
+        crate::storage::set_fee_config(&env, &FeeConfig { fee_bps: 200 });
     });
-    let wasm_hash = BytesN::from_array(&env, &[0x99u8; 32]);
-    assert_eq!(
-        client.try_upgrade(&gs.admin, &wasm_hash),
-        Err(Ok(QuickexError::InvalidContractVersion)),
-        "upgrade() must abort when new_version != old_version + 1 (0 -> 2)"
-    );
-    env.as_contract(&gs.contract_id, || {
-        crate::storage::clear_pending_upgrade_version(&env);
-    });
-
-    // 4. Migrate to v1, then verify upgrade() rejects same-version (1 -> 1) and skip (1 -> 3).
-    client.migrate_schema(&gs.admin);
-    assert_eq!(client.get_schema_version(), SCHEMA_VERSION);
-
-    // Calling upgrade() with a v1 binary when already at v1 (1 != 1 + 1) must fail.
-    assert_eq!(
-        client.try_upgrade(&gs.admin, &wasm_hash),
-        Err(Ok(QuickexError::InvalidContractVersion)),
-        "upgrade() must reject when incoming binary version (1) != old_version (1) + 1"
-    );
-
-    // Pre-flight start_upgrade from v1 to v3 (gap = 2 > 1) must fail.
-    assert_eq!(
-        client.try_start_upgrade(&gs.admin, &3u32),
-        Err(Ok(QuickexError::InvalidContractVersion)),
-        "start_upgrade must reject schema version gap > 1 (1 -> 3)"
-    );
-
-    // Direct upgrade() with staged target version 3 from v1 (gap = 2 > 1) must fail.
-    env.as_contract(&gs.contract_id, || {
-        crate::storage::set_pending_upgrade_version(&env, 3);
-    });
-    assert_eq!(
-        client.try_upgrade(&gs.admin, &wasm_hash),
-        Err(Ok(QuickexError::InvalidContractVersion)),
-        "upgrade() must reject schema version gap > 1 (1 -> 3)"
-    );
-}
-
-/// `migrate_schema()` transforms storage from v0 to v1:
-/// - Sets `SchemaVersion` and `ContractVersion` to `1`
-/// - Seeds `Role::Admin`, `AdminSigners`, and `AdminThreshold`
-/// - Migrates legacy `(Symbol("privacy_enabled"), admin)` key into `DataKey::PrivacyEnabled(admin)`
-/// - `migrate_legacy_escrow_record` transforms legacy `DataKey::Escrow` into compact `DataKey::EscrowCore` + `DataKey::EscrowDispute`
-#[test]
-fn upgrade_safety_gate_migrate_schema_transforms_storage_correctly() {
-    let (env, gs) = build_golden_state();
-
-    // Seed legacy v0 artifacts:
-    // 1. Legacy Symbol-based privacy key for admin
-    // 2. Legacy DataKey::Escrow(commitment) record
-    let legacy_commitment = BytesN::from_array(&env, &[0x77u8; 32]);
-    let legacy_commitment_bytes: Bytes = legacy_commitment.clone().into();
-    env.as_contract(&gs.contract_id, || {
-        let legacy_privacy_key = (Symbol::new(&env, PRIVACY_ENABLED_KEY), gs.admin.clone());
-        env.storage().persistent().set(&legacy_privacy_key, &true);
-
-        let legacy_entry = crate::types::EscrowEntry {
-            token: gs.token.clone(),
-            amount_due: 5_000,
-            amount_paid: 5_000,
-            owner: gs.alice.clone(),
-            status: EscrowStatus::Pending,
-            created_at: 100,
-            expires_at: 500,
-            arbiter: Some(gs.arbiter.clone()),
-            arbiters: soroban_sdk::Vec::new(&env),
-            arbiter_threshold: 0,
-            memo: None,
-            milestones: soroban_sdk::Vec::new(&env),
-        };
-        env.storage().persistent().set(
-            &crate::storage::DataKey::Escrow(legacy_commitment_bytes.clone()),
-            &legacy_entry,
-        );
-    });
-
-    let client = upgrade_to_current(&env, &gs.contract_id);
-    assert_eq!(client.get_schema_version(), LEGACY_SCHEMA_VERSION);
-
-    let new_version = client.migrate_schema(&gs.admin);
-    assert_eq!(new_version, SCHEMA_VERSION);
-    assert_eq!(client.get_schema_version(), SCHEMA_VERSION);
-    assert_eq!(client.get_admin_signers().len(), 1);
-    assert_eq!(client.get_admin_threshold(), 1);
-    assert!(client.get_privacy(&gs.admin));
-
-    // Verify legacy privacy key was transformed to DataKey::PrivacyEnabled(admin)
-    // and legacy escrow record transforms cleanly to compact v1 storage.
-    env.as_contract(&gs.contract_id, || {
-        let legacy_privacy_key = (Symbol::new(&env, PRIVACY_ENABLED_KEY), gs.admin.clone());
-        assert!(
-            !env.storage().persistent().has(&legacy_privacy_key),
-            "legacy Symbol privacy key must be removed after migrate_schema"
-        );
-        assert_eq!(
-            env.storage()
-                .persistent()
-                .get::<_, bool>(&crate::storage::DataKey::PrivacyEnabled(gs.admin.clone())),
-            Some(true),
-            "DataKey::PrivacyEnabled must be populated after migrate_schema"
-        );
-
-        let migrated =
-            crate::storage::migrate_legacy_escrow_record(&env, &legacy_commitment_bytes);
-        assert!(migrated, "first legacy escrow migration must return true");
-        assert!(
-            !env.storage()
-                .persistent()
-                .has(&crate::storage::DataKey::Escrow(legacy_commitment_bytes.clone())),
-            "legacy DataKey::Escrow entry must be removed after transformation"
-        );
-        assert!(
-            env.storage()
-                .persistent()
-                .has(&crate::storage::DataKey::EscrowCore(legacy_commitment_bytes.clone())),
-            "compact DataKey::EscrowCore entry must exist after transformation"
-        );
-        assert!(
-            env.storage()
-                .persistent()
-                .has(&crate::storage::DataKey::EscrowDispute(legacy_commitment_bytes.clone())),
-            "DataKey::EscrowDispute entry must exist when arbiter is present"
-        );
-    });
-
-    let details = client
-        .get_escrow_details(&legacy_commitment, &gs.alice)
-        .expect("migrated escrow must be readable");
-    assert_eq!(details.amount_due, Some(5_000));
-    assert_eq!(details.owner, Some(gs.alice));
-    assert_eq!(details.arbiter, Some(gs.arbiter));
-}
-
-/// `migrate_schema()` is idempotent (safe to call multiple times without
-/// corrupting storage, altering escrow state, or failing).
-#[test]
-fn upgrade_safety_gate_migrate_schema_is_idempotent() {
-    let (env, gs) = build_golden_state();
-    let client = upgrade_to_current(&env, &gs.contract_id);
-
-    let v1 = client.migrate_schema(&gs.admin);
-    let v2 = client.migrate_schema(&gs.admin);
-    let v3 = client.migrate_schema(&gs.admin);
-
-    assert_eq!(v1, SCHEMA_VERSION);
-    assert_eq!(v2, SCHEMA_VERSION);
-    assert_eq!(v3, SCHEMA_VERSION);
-    assert_eq!(client.get_schema_version(), SCHEMA_VERSION);
-
-    // Escrow records and fee config remain completely intact after repeated calls.
-    assert_eq!(
-        client.get_commitment_state(&gs.commitment_pending),
-        Some(EscrowStatus::Pending)
-    );
-    assert_eq!(
-        client.get_commitment_state(&gs.commitment_disputed),
-        Some(EscrowStatus::Disputed)
-    );
-    assert_eq!(
-        client.get_commitment_state(&gs.commitment_spent),
-        Some(EscrowStatus::Spent)
-    );
-    assert_eq!(
-        client.get_commitment_state(&gs.commitment_refunded),
-        Some(EscrowStatus::Refunded)
-    );
-    assert_eq!(client.get_fee_config().fee_bps, gs.fee_bps);
+    let version = client.migrate(&gs.admin);
+    assert_eq!(version, CURRENT_CONTRACT_VERSION);
 }

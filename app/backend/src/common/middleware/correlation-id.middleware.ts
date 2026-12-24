@@ -1,18 +1,9 @@
 import { Injectable, NestMiddleware } from '@nestjs/common';
 import { Request, Response, NextFunction } from 'express';
-import {
-  getCurrentCorrelationId,
-  generateCorrelationId,
-  runWithCorrelationId,
-  CORRELATION_ID_HEADER,
-} from '../context/correlation.context';
+import { v4 as uuidv4 } from 'uuid';
+import { trace } from '@opentelemetry/api';
 
-/**
- * Strict allowlist for client-supplied correlation IDs.
- * Only opaque, log-safe characters are accepted, bounded to 128 chars to
- * prevent header/log injection and unbounded memory growth.
- */
-const CORRELATION_ID_PATTERN = /^[A-Za-z0-9._:-]{1,128}$/;
+import { withCorrelationId } from '../../tracing/correlation-baggage';
 
 @Injectable()
 export class CorrelationIdMiddleware implements NestMiddleware {
@@ -31,23 +22,12 @@ export class CorrelationIdMiddleware implements NestMiddleware {
     // legacy aliases so existing clients keep working.
     res.setHeader('x-request-id', correlationId);
     res.setHeader('x-correlation-id', correlationId);
-    res.setHeader(CORRELATION_ID_HEADER, correlationId);
     req['correlationId'] = correlationId;
 
-    // Propagate the ID across all downstream async work (controllers, services
-    // and any outbound calls to Horizon, Soroban RPC or Supabase) via ALS.
-    runWithCorrelationId(correlationId, () => next());
-  }
-
-  /**
-   * Returns the value when it is a non-empty string matching the strict
-   * correlation-ID allowlist, otherwise `undefined`.
-   */
-  private sanitize(value: unknown): string | undefined {
-    if (typeof value !== 'string') {
-      return undefined;
-    }
-    const trimmed = value.trim();
-    return CORRELATION_ID_PATTERN.test(trimmed) ? trimmed : undefined;
+    // Tag the inbound request's span, and carry the id in OTel baggage so
+    // downstream RPC/Horizon/DB spans (which never see `req`) can tag
+    // themselves too — see tracing/trace-span.util.ts and traced-fetch.ts.
+    trace.getActiveSpan()?.setAttribute('correlation_id', correlationId);
+    withCorrelationId(correlationId, next);
   }
 }

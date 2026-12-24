@@ -1,5 +1,18 @@
 use crate::{errors::QuickexError, events, storage, types::CachedOraclePrice};
-use soroban_sdk::{Address, Env};
+use soroban_sdk::{Address, Env, Vec};
+
+/// Maximum number of observations retained per asset in the ring buffer.
+pub const ORACLE_OBSERVATION_WINDOW: u32 = 5;
+
+/// Default maximum single-update deviation (in basis points) when no explicit
+/// circuit-breaker threshold is configured.
+pub const DEFAULT_MAX_DEVIATION_BPS: u32 = 1_000;
+use crate::{
+    errors::QuickexError,
+    events, fee, storage,
+    types::{CachedOraclePrice, OracleAggregationConfig},
+};
+use soroban_sdk::{Address, Env, Vec};
 
 /// Read-only view of the oracle fee configuration.
 pub fn get_oracle_fee_config(env: &Env) -> Option<crate::types::OracleFeeConfig> {
@@ -35,22 +48,98 @@ pub fn fetch_price(env: &Env, _oracle: &Address) -> Result<(i128, u64), QuickexE
 /// Record a new oracle price in the contract storage.
 ///
 /// Only callable by the contract itself (admin-gated at the call site).
-/// Emits a `OraclePriceUpdated` event with the new price and timestamp.
+/// Enforces strict monotonic timestamps and a deviation circuit breaker
+/// relative to the prior valid observation. Emits `OraclePriceUpdated` on
+/// success and `OracleDeviationRejected` when a spike is rejected.
 pub fn record_price(env: &Env, price_micros: i128) -> Result<(), QuickexError> {
     if price_micros <= 0 {
         return Err(QuickexError::OraclePriceInvalid);
     }
 
     let now = env.ledger().timestamp();
+
+    // Enforce strict monotonic observation timestamps.
+    if let Some(prev) = storage::get_cached_oracle_price(env) {
+        if now <= prev.recorded_at {
+            return Err(QuickexError::OraclePriceInvalid);
+        }
+
+        // Deviation circuit breaker relative to the prior valid observation.
+        let max_deviation_bps = get_max_deviation_bps(env);
+        if exceeds_deviation_bps(prev.price_micros, price_micros, max_deviation_bps) {
+            events::publish_oracle_deviation_rejected(env, price_micros, prev.price_micros, now);
+            return Err(QuickexError::OraclePriceInvalid);
+        }
+    }
+
     let record = CachedOraclePrice {
         price_micros,
         recorded_at: now,
     };
 
     storage::set_cached_oracle_price(env, &record);
+    push_observation(env, &record);
     events::publish_oracle_price_updated(env, price_micros, now);
 
     Ok(())
+}
+
+/// Compute a median/TWAP-resistant price from the bounded observation ring
+/// buffer. Returns `None` when there are insufficient observations to form a
+/// robust estimate, allowing callers to fall back to static fee basis points.
+pub fn get_twap_price(env: &Env) -> Option<i128> {
+    let observations = get_observations(env);
+    let len = observations.len();
+    if len == 0 {
+        return None;
+    }
+
+    // Require at least 3 observations for a robust median; otherwise fall back.
+    if len < 3 {
+        return None;
+    }
+
+    let mut prices: Vec<i128> = Vec::new(env);
+    for i in 0..len {
+        if let Some(obs) = observations.get(i) {
+            prices.push_back(obs.price_micros);
+        }
+    }
+
+    let n = prices.len();
+    if n == 0 {
+        return None;
+    }
+
+    // Simple insertion sort on the small bounded window.
+    for i in 1..n {
+        let mut j = i;
+        while j > 0 {
+            let a = prices.get(j - 1).unwrap();
+            let b = prices.get(j).unwrap();
+            if a > b {
+                prices.set(j - 1, b);
+                prices.set(j, a);
+                j -= 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    let median = if n % 2 == 1 {
+        prices.get(n / 2).unwrap()
+    } else {
+        let a = prices.get(n / 2 - 1).unwrap();
+        let b = prices.get(n / 2).unwrap();
+        (a + b) / 2
+    };
+
+    if median > 0 {
+        Some(median)
+    } else {
+        None
+    }
 }
 
 /// Check whether a price record is fresh (not stale) given the current
@@ -65,6 +154,354 @@ pub fn is_price_fresh(env: &Env, record: &CachedOraclePrice) -> bool {
     let now = env.ledger().timestamp();
     let age = now.saturating_sub(record.recorded_at);
     age <= config.stale_threshold_secs && record.price_micros > 0
+}
+
+/// Return the configured max deviation in basis points, defaulting to
+/// `DEFAULT_MAX_DEVIATION_BPS` when unset.
+fn get_max_deviation_bps(env: &Env) -> u32 {
+    storage::get_oracle_max_deviation_bps(env).unwrap_or(DEFAULT_MAX_DEVIATION_BPS)
+}
+
+/// Returns true when `new_price` deviates from `prev_price` by more than
+/// `max_deviation_bps` basis points.
+fn exceeds_deviation_bps(prev_price: i128, new_price: i128, max_deviation_bps: u32) -> bool {
+    if prev_price <= 0 {
+        return false;
+    }
+    let diff = if new_price >= prev_price {
+        new_price - prev_price
+    } else {
+        prev_price - new_price
+    };
+    // diff / prev_price > max_deviation_bps / 10_000
+    // => diff * 10_000 > max_deviation_bps * prev_price
+    diff.saturating_mul(10_000) > (max_deviation_bps as i128).saturating_mul(prev_price)
+}
+
+/// Append an observation to the bounded ring buffer, evicting the oldest
+/// entry when the window is full.
+fn push_observation(env: &Env, record: &CachedOraclePrice) {
+    let mut observations = get_observations(env);
+    if observations.len() >= ORACLE_OBSERVATION_WINDOW {
+        observations.pop_front();
+    }
+    observations.push_back(record.clone());
+    storage::set_oracle_observations(env, &observations);
+}
+
+/// Read the current observation ring buffer for the asset.
+fn get_observations(env: &Env) -> Vec<CachedOraclePrice> {
+    storage::get_oracle_observations(env).unwrap_or_else(|| Vec::new(env))
+// ---------------------------------------------------------------------------
+// Multi-source aggregation (SC-W8-06 / Issue #867)
+// ---------------------------------------------------------------------------
+//
+// The single-source `fetch_price`/`record_price` pair above remains
+// untouched for backward compatibility: contracts that never register a
+// source keep behaving exactly as before. Once at least one source is
+// registered, `fetch_effective_price` switches over to the median-based
+// aggregation implemented here.
+
+/// Maximum number of trusted oracle sources that may be registered at any one time.
+///
+/// Gas budget and safety justification for [`MAX_ORACLE_SOURCES`]:
+///
+/// On every price-aware fee calculation (which runs within `deposit`, `withdraw`,
+/// `refund`, and batch entrypoints), [`fetch_effective_price`] resolves the
+/// median of all registered, fresh oracle sources via [`fetch_aggregated_price`].
+///
+/// That aggregation performs:
+/// 1. A persistent storage lookup for each registered source's price record
+///    ([`storage::DataKey::OracleSourcePrice`]).
+/// 2. In-memory validation (staleness and non-zero checks).
+/// 3. An O(n²) insertion sort ([`insert_sorted_by_price`]) over the fresh sources.
+/// 4. Outlier detection, computing deviation basis points for each quote and
+///    emitting an [`OracleSourceExcluded`] event for each outlier.
+/// 5. A second median selection and timestamp scan over the surviving quotes.
+///
+/// Resource budget breakdown at `n = MAX_ORACLE_SOURCES` (10):
+/// - Storage footprint: 10 price records, 1 sources list, 1 aggregation config, and 1 fee config = 13 persistent ledger reads (well below Soroban per-transaction read limits).
+/// - Sorting CPU cost: at n = 10, worst-case insertion sort requires at most 10 × 9 / 2 = 45 comparisons and vector element shifts.
+/// - Event budget: at most 10 `OracleSourceExcluded` events if all feeds deviate.
+/// - Execution margin: total aggregation CPU cost remains well under 1,000,000 instructions (~0.25% of the 400M instruction transaction budget).
+///
+/// We choose **10** as a conservative limit that:
+/// 1. Bounds the quadratic insertion sort cost to negligible CPU instructions.
+/// 2. Prevents unbounded persistent storage reads during settlement transactions.
+/// 3. Matches standard DeFi oracle aggregation patterns (typically 3–7 primary
+///    feeds with 2–3 fallback providers).
+/// 4. Provides high Byzantine fault tolerance (resilient to up to 4 faulty/outlier
+///    sources with `min_sources = 5`).
+pub const MAX_ORACLE_SOURCES: u32 = 10;
+
+/// Register a trusted oracle source address (**Admin or Operator only** —
+/// enforced by the caller in `lib.rs`).
+///
+/// Each registered source pushes its own price via
+/// [`record_source_price`], authorizing with its own key. This bounds the
+/// blast radius of a single compromised feed: it can only corrupt its own
+/// entry, which the aggregation in [`fetch_aggregated_price`] can then
+/// outlier-filter against the other independent sources.
+///
+/// # Errors
+/// * `OracleSourceAlreadyRegistered` - `source` is already registered
+/// * `OracleSourceLimitExceeded` - Registry has reached [`MAX_ORACLE_SOURCES`]
+pub fn register_source(env: &Env, source: Address) -> Result<(), QuickexError> {
+    let mut sources = storage::get_oracle_sources(env);
+    if sources.contains(source.clone()) {
+        return Err(QuickexError::OracleSourceAlreadyRegistered);
+    }
+    if sources.len() >= MAX_ORACLE_SOURCES {
+        return Err(QuickexError::OracleSourceLimitExceeded);
+    }
+    sources.push_back(source.clone());
+    storage::set_oracle_sources(env, &sources);
+    events::publish_oracle_source_registered(env, source);
+    Ok(())
+}
+
+/// Unregister a previously-registered oracle source.
+pub fn unregister_source(env: &Env, source: Address) -> Result<(), QuickexError> {
+    let sources = storage::get_oracle_sources(env);
+    let mut updated = Vec::new(env);
+    let mut found = false;
+    for s in sources.iter() {
+        if s != source {
+            updated.push_back(s);
+        } else {
+            found = true;
+        }
+    }
+    if !found {
+        return Err(QuickexError::OracleSourceNotRegistered);
+    }
+    storage::set_oracle_sources(env, &updated);
+    events::publish_oracle_source_unregistered(env, source);
+    Ok(())
+}
+
+/// List the currently-registered oracle source addresses.
+pub fn get_sources(env: &Env) -> Vec<Address> {
+    storage::get_oracle_sources(env)
+}
+
+/// Configure the multi-source aggregation policy (**Admin or Operator
+/// only** — enforced by the caller in `lib.rs`).
+///
+/// # Errors
+/// * `InvalidAmount` - `min_sources` is 0, or `max_deviation_bps` exceeds 10_000 (100%)
+pub fn set_aggregation_config(
+    env: &Env,
+    min_sources: u32,
+    max_deviation_bps: u32,
+) -> Result<(), QuickexError> {
+    if min_sources == 0 {
+        return Err(QuickexError::InvalidAmount);
+    }
+    if max_deviation_bps > fee::MAX_FEE_BPS {
+        return Err(QuickexError::InvalidAmount);
+    }
+    storage::set_oracle_aggregation_config(
+        env,
+        &OracleAggregationConfig {
+            min_sources,
+            max_deviation_bps,
+        },
+    );
+    Ok(())
+}
+
+/// Read the current multi-source aggregation policy.
+pub fn get_aggregation_config(env: &Env) -> OracleAggregationConfig {
+    storage::get_oracle_aggregation_config(env)
+}
+
+/// Record a fresh price from a registered oracle source.
+///
+/// `source` must authorize the call itself and must already be registered
+/// via [`register_source`] — unlike the legacy [`record_price`], an
+/// Admin/Operator role does **not** substitute for the source's own
+/// signature, so compromising the admin key alone cannot forge a source's
+/// price.
+///
+/// # Errors
+/// * `OracleSourceNotRegistered` - `source` is not on the registry
+/// * `OraclePriceInvalid` - Price is zero or negative
+pub fn record_source_price(
+    env: &Env,
+    source: &Address,
+    price_micros: i128,
+) -> Result<(), QuickexError> {
+    source.require_auth();
+
+    if !storage::get_oracle_sources(env).contains(source.clone()) {
+        return Err(QuickexError::OracleSourceNotRegistered);
+    }
+    if price_micros <= 0 {
+        return Err(QuickexError::OraclePriceInvalid);
+    }
+
+    let now = env.ledger().timestamp();
+    storage::set_oracle_source_price(
+        env,
+        source,
+        &CachedOraclePrice {
+            price_micros,
+            recorded_at: now,
+        },
+    );
+    events::publish_oracle_source_price_recorded(env, source.clone(), price_micros, now);
+    Ok(())
+}
+
+/// Insert `item` into `sorted` (ascending by price), keeping it sorted.
+///
+/// Plain insertion sort: the contract has no `alloc`/`std` sort available,
+/// and the number of oracle sources is expected to stay small (single
+/// digits to low tens), so O(n²) is negligible here.
+fn insert_sorted_by_price(sorted: &mut Vec<(Address, i128, u64)>, item: (Address, i128, u64)) {
+    let len = sorted.len();
+    let mut idx = 0u32;
+    while idx < len {
+        let (_, price, _) = sorted.get_unchecked(idx);
+        if price >= item.1 {
+            break;
+        }
+        idx += 1;
+    }
+    sorted.insert(idx, item);
+}
+
+/// Median price of an ascending-sorted, non-empty quote list.
+///
+/// Even-length lists use the floor-average of the two middle prices,
+/// matching the codebase's existing floor-rounding convention for
+/// deterministic fee math (see [`fee::fee_from_bps_floor`]).
+fn median_of_sorted(sorted: &Vec<(Address, i128, u64)>) -> i128 {
+    let n = sorted.len();
+    if n % 2 == 1 {
+        sorted.get_unchecked(n / 2).1
+    } else {
+        let a = sorted.get_unchecked(n / 2 - 1).1;
+        let b = sorted.get_unchecked(n / 2).1;
+        a.saturating_add(b) / 2
+    }
+}
+
+/// Absolute deviation of `price` from `median`, in basis points of `median`.
+fn deviation_bps(price: i128, median: i128) -> u32 {
+    if median <= 0 {
+        // Unreachable in practice: median is derived from prices already
+        // validated as positive. Treat defensively as maximal deviation
+        // rather than dividing by zero.
+        return u32::MAX;
+    }
+    let diff = (price - median).abs();
+    let bps = diff.saturating_mul(fee::BPS_DENOMINATOR) / median;
+    if bps > u32::MAX as i128 {
+        u32::MAX
+    } else {
+        bps as u32
+    }
+}
+
+/// Compute the aggregated multi-source oracle price (SC-W8-06).
+///
+/// 1. Collects each registered source's cached price, keeping only those
+///    that are fresh per the existing staleness guard (positive price,
+///    age within `OracleFeeConfig::stale_threshold_secs`).
+/// 2. Fails closed with `OracleInsufficientSources` if fewer than
+///    `min_sources` are fresh.
+/// 3. Computes the median of the fresh set, then excludes any source
+///    deviating from it by more than `max_deviation_bps`, publishing an
+///    `OracleSourceExcluded` event for each one excluded.
+/// 4. Fails closed again if outlier exclusion drops the count below
+///    `min_sources`; otherwise returns the median of the surviving set.
+///
+/// # Errors
+/// * `OraclePriceUnavailable` - No oracle fee config is set (needed for the staleness threshold)
+/// * `OracleInsufficientSources` - Fewer than `min_sources` fresh, non-outlier sources
+pub fn fetch_aggregated_price(env: &Env) -> Result<(i128, u64), QuickexError> {
+    let sources = storage::get_oracle_sources(env);
+    let agg_config = storage::get_oracle_aggregation_config(env);
+    let fee_config =
+        storage::get_oracle_fee_config(env).ok_or(QuickexError::OraclePriceUnavailable)?;
+
+    let now = env.ledger().timestamp();
+
+    let mut fresh: Vec<(Address, i128, u64)> = Vec::new(env);
+    for source in sources.iter() {
+        let record = match storage::get_oracle_source_price(env, &source) {
+            Some(r) => r,
+            None => continue,
+        };
+        if record.price_micros <= 0 {
+            continue;
+        }
+        let age = now.saturating_sub(record.recorded_at);
+        if age > fee_config.stale_threshold_secs {
+            continue;
+        }
+        insert_sorted_by_price(
+            &mut fresh,
+            (source, record.price_micros, record.recorded_at),
+        );
+    }
+
+    if fresh.len() < agg_config.min_sources {
+        return Err(QuickexError::OracleInsufficientSources);
+    }
+
+    let preliminary_median = median_of_sorted(&fresh);
+
+    let mut kept: Vec<(Address, i128, u64)> = Vec::new(env);
+    for i in 0..fresh.len() {
+        let (source, price, recorded_at) = fresh.get_unchecked(i);
+        let dev_bps = deviation_bps(price, preliminary_median);
+        if dev_bps > agg_config.max_deviation_bps {
+            events::publish_oracle_source_excluded(
+                env,
+                source,
+                price,
+                preliminary_median,
+                dev_bps,
+                now,
+            );
+        } else {
+            kept.push_back((source, price, recorded_at));
+        }
+    }
+
+    if kept.len() < agg_config.min_sources {
+        return Err(QuickexError::OracleInsufficientSources);
+    }
+
+    let final_median = median_of_sorted(&kept);
+    let mut latest_recorded_at = 0u64;
+    for i in 0..kept.len() {
+        let recorded_at = kept.get_unchecked(i).2;
+        if recorded_at > latest_recorded_at {
+            latest_recorded_at = recorded_at;
+        }
+    }
+
+    Ok((final_median, latest_recorded_at))
+}
+
+/// Resolve the effective oracle price: multi-source aggregation when any
+/// sources are registered, otherwise the legacy single cached price.
+///
+/// This is the function [`crate::fee`] calls, so fee calculation
+/// automatically benefits from aggregation once an admin registers sources
+/// — no other call site needs to change.
+pub fn fetch_effective_price(
+    env: &Env,
+    legacy_oracle: &Address,
+) -> Result<(i128, u64), QuickexError> {
+    if storage::get_oracle_sources(env).is_empty() {
+        return fetch_price(env, legacy_oracle);
+    }
+    fetch_aggregated_price(env)
 }
 
 #[cfg(test)]

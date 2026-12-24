@@ -6,12 +6,24 @@ use soroban_sdk::{Address, Env};
 /// Maximum allowable fee in basis points (100% = 10_000 bps).
 pub const MAX_FEE_BPS: u32 = 10_000;
 
+/// Maximum combined platform + arbiter fee in basis points (INV-10).
+pub const MAX_TOTAL_FEE_BPS: u32 = 10_000;
+
 /// Denominator for basis-point fee math.
 pub const BPS_DENOMINATOR: i128 = 10_000;
 
 /// Reject fee basis points that exceed [`MAX_FEE_BPS`].
 pub fn validate_fee_bps(fee_bps: u32) -> Result<(), QuickexError> {
     if fee_bps > MAX_FEE_BPS {
+        return Err(QuickexError::InvalidAmount);
+    }
+    Ok(())
+}
+
+/// Reject combined platform + arbiter basis points that exceed [`MAX_TOTAL_FEE_BPS`].
+pub fn validate_total_fee_bps(platform_bps: u32, arbiter_bps: u32) -> Result<(), QuickexError> {
+    let total = platform_bps.saturating_add(arbiter_bps);
+    if total > MAX_TOTAL_FEE_BPS {
         return Err(QuickexError::InvalidAmount);
     }
     Ok(())
@@ -58,6 +70,49 @@ pub fn fee_from_bps_ceil(amount: i128, bps: u32) -> i128 {
         floor
     } else {
         floor.saturating_add(1)
+    }
+}
+
+/// Compute the net recipient payout after platform and arbiter fees.
+///
+/// Returns `None` when the combined fees would consume the entire amount
+/// (i.e. net payout is not strictly positive). Zero-amount escrows are
+/// preserved separately (INV-09) and are not treated as dust.
+pub fn net_recipient_amount(
+    amount: i128,
+    platform_bps: u32,
+    arbiter_bps: u32,
+) -> Option<i128> {
+    if amount <= 0 {
+        return Some(0);
+    }
+    let platform_fee = fee_from_bps_floor(amount, platform_bps);
+    let arbiter_fee = fee_from_bps_floor(amount, arbiter_bps);
+    let total_fee = platform_fee.saturating_add(arbiter_fee);
+    let net = amount.saturating_sub(total_fee);
+    if net > 0 {
+        Some(net)
+    } else {
+        None
+    }
+}
+
+/// Validate that a non-zero deposit yields a strictly positive net payout
+/// after platform and arbiter fees (dust-threshold enforcement).
+///
+/// Zero-amount escrows are accepted here to preserve INV-09 semantics.
+pub fn validate_min_deposit(
+    amount: i128,
+    platform_bps: u32,
+    arbiter_bps: u32,
+) -> Result<(), QuickexError> {
+    validate_total_fee_bps(platform_bps, arbiter_bps)?;
+    if amount <= 0 {
+        return Ok(());
+    }
+    match net_recipient_amount(amount, platform_bps, arbiter_bps) {
+        Some(_) => Ok(()),
+        None => Err(QuickexError::InvalidAmount),
     }
 }
 
@@ -114,8 +169,10 @@ pub fn calculate_fee_for_token(env: &Env, token: &Address, amount: i128) -> i128
 ///
 /// When oracle fee config is set, this function REQUIRES a fresh oracle price
 /// to compute the dynamic fee. If the price is stale or unavailable, it returns
-/// [`QuickexError::OracleStalePrice`] or [`QuickexError::OraclePriceUnavailable`]
-/// — it does NOT silently fall back to static basis points.
+/// [`QuickexError::OracleStalePrice`], [`QuickexError::OraclePriceUnavailable`],
+/// or — when sources are registered and too few are fresh/agree —
+/// [`QuickexError::OracleInsufficientSources`]. It does NOT silently fall
+/// back to static basis points on any of these.
 ///
 /// When no oracle config exists, the global static [`FeeConfig`] is used (Ok).
 pub fn calculate_fee_price_aware(
@@ -129,7 +186,7 @@ pub fn calculate_fee_price_aware(
     if storage::get_oracle_fee_config(env).is_some() {
         // Oracle is configured — require a fresh price.
         let oracle_config = storage::get_oracle_fee_config(env).unwrap();
-        let (price_micros, _) = oracle::fetch_price(env, &oracle_config.oracle)?;
+        let (price_micros, _) = oracle::fetch_effective_price(env, &oracle_config.oracle)?;
         if price_micros > 0 {
             let fee = oracle_config
                 .usd_fee_micros

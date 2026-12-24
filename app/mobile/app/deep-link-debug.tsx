@@ -1,3 +1,4 @@
+import { guardDebugScreen } from '../services/network-switch-guard';
 import React, { useMemo, useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, TextInput, View } from 'react-native';
 import { SafeAreaView } from 'react-native-safe-area-context';
@@ -13,7 +14,7 @@ const EXAMPLE_LINKS = [
   'https://quickex.to/transaction/tx_demo_12345?memo=coffee',
 ];
 
-export default function DeepLinkDebugScreen() {
+function DeepLinkDebugScreen() {
   const { theme } = useTheme();
   const [input, setInput] = useState('');
   const result = useMemo(() => resolveDeepLink(input), [input]);
@@ -110,3 +111,5 @@ const styles = StyleSheet.create({
   },
   openButtonText: { fontSize: 16, fontWeight: '700' },
 });
+
+export default guardDebugScreen(DeepLinkDebugScreen);

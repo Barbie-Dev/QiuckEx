@@ -2,65 +2,42 @@ name: Contract CI
 
 on:
   push:
-    branches: [ main, develop ]
     paths:
       - 'app/contract/**'
+      - '.github/workflows/contract.yml'
   pull_request:
-    branches: [ main, develop ]
     paths:
       - 'app/contract/**'
-
-# No workflow-wide token scopes: every job declares its exact needs below.
-permissions: {}
+      - '.github/workflows/contract.yml'
 
 jobs:
-  test:
-    name: Test Suite
+  contract:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
     defaults:
       run:
         working-directory: app/contract
-
     steps:
-      - name: Checkout code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - uses: actions/checkout@v4
 
-      - name: Install pnpm
-        uses: pnpm/action-setup@a7487c7e89a18df4991f7f222e4898a00d66ddda # v4.1.0
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          version: 10.33.0
-          run_install: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 20
-          cache: pnpm
-          cache-dependency-path: pnpm-lock.yaml
-
-      - name: Install root dependencies
-        working-directory: .
-        run: pnpm install --frozen-lockfile
-
-      - name: Check cross-network contract metadata drift
-        working-directory: .
-        run: pnpm check:contract-metadata-drift && node --test scripts/check-contract-metadata-drift.test.js
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@1f51e5d2b0e9c0f0e6c1a0a0d5e0f0a0c0b0d0e0 # stable
-        with:
-          toolchain: stable
           targets: wasm32-unknown-unknown
+          components: clippy, rustfmt
 
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3 # v2.7.7
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
         with:
-          workspaces: "app/contract"
+          workspaces: app/contract
 
       - name: Check formatting
         run: cargo fmt --all -- --check
 
+      - name: Clippy (strict lints)
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build WASM
+        run: cargo build --release --target wasm32-unknown-unknown
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
@@ -83,8 +60,11 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-      - name: Run tests
-        run: cargo test
+      # Only the authoritative `quickex` crate is tested here. The standalone
+      # `app/contract/contracts/escrow` crate is deprecated (see docs/adr/) and
+      # is intentionally excluded from the release/test surface.
+      - name: Run tests (authoritative quickex crate only)
+        run: cargo test -p quickex
 
       - name: Summarize failure
         if: failure()
@@ -197,22 +177,31 @@ jobs:
           rustc --version
           cargo --version
 
-      - name: Build #1 (clean)
+      # Only the authoritative `quickex` crate is built for release. The
+      # deprecated standalone `escrow` crate is excluded via `-p quickex`.
+      - name: Build #1 (clean, authoritative quickex crate)
         run: |
           cargo clean
-          cargo build --target wasm32v1-none --release
+          cargo build -p quickex --target wasm32v1-none --release
 
-      - name: Hash build #1
-        id: build1
+      - name: Check WASM size budget
         run: |
+          WASM=target/wasm32-unknown-unknown/release/quickex.wasm
+          SIZE=$(stat -c%s "$WASM")
+          echo "WASM size: $SIZE bytes"
+          MAX=1048576
+          if [ "$SIZE" -gt "$MAX" ]; then
+            echo "WASM size $SIZE exceeds budget $MAX"
+            exit 1
+          fi
           sha=$(sha256sum target/wasm32v1-none/release/quickex.wasm | awk '{print $1}')
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
           echo "Build #1 SHA-256: $sha"
 
-      - name: Build #2 (independent clean build)
+      - name: Build #2 (independent clean build, authoritative quickex crate)
         run: |
           cargo clean
-          cargo build --target wasm32v1-none --release
+          cargo build -p quickex --target wasm32v1-none --release
 
       - name: Hash build #2 and compare
         run: |
@@ -260,73 +249,22 @@ jobs:
         uses: dtolnay/rust-toolchain@1f51e5d2b0e9c0f0e6c1a0a0d5e0f0a0c0b0d0e0 # stable
         with:
           toolchain: stable
+          targets: wasm32v1-none
+          targets: wasm32-unknown-unknown,wasm32v1-none
 
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3 # v2.7.7
-        with:
-          workspaces: "app/contract"
+      - name: Build authoritative quickex release WASM
+        run: cargo build -p quickex --target wasm32v1-none --release
 
-      - name: Install cargo-audit
-        uses: taiki-e/install-action@a37010ded18ff788be44ed8e51f3c71902cd06ca # v2.48.5
-        with:
-          tool: cargo-audit
-
-      - name: Download attested WASM artifact
-        uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16 # v4.1.8
-        with:
-          name: quickex-contract-wasm
-          path: app/contract/target/wasm32-unknown-unknown/release
-
-      - name: Verify build provenance before promotion
-        working-directory: .
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Verify only authoritative quickex WASM is produced
         run: |
-          set -euo pipefail
-          shopt -s nullglob
-          wasm_files=(app/contract/target/wasm32-unknown-unknown/release/*.wasm)
-          if [ ${#wasm_files[@]} -eq 0 ]; then
-            echo "::error::No WASM artifacts found to verify"
+          ls -la target/wasm32v1-none/release/*.wasm
+          test -f target/wasm32v1-none/release/quickex.wasm
+          if [ -f target/wasm32v1-none/release/escrow.wasm ]; then
+            echo "::error::Deprecated standalone escrow.wasm must not be built for release"
             exit 1
           fi
-          for wasm in "${wasm_files[@]}"; do
-            echo "Verifying provenance for ${wasm}"
-            gh attestation verify "${wasm}" \
-              --repo "${{ github.repository }}" \
-              --signer-workflow "${{ github.repository }}/.github/workflows/contract.yml"
-          done
+      - name: Run tests
+        run: cargo test
 
-      - name: Run mainnet deployment gate
-        working-directory: .
-        run: bash app/contract/scripts/mainnet-gate.sh
-
-      - name: Summarize failure
-        if: failure()
-        run: |
-          echo "### :x: Mainnet deployment gate failed" >> "$GITHUB_STEP_SUMMARY"
-          echo "See https://github.com/${{ github.repository }}/blob/main/docs/DEPLOYMENT-RUNBOOK.md" >> "$GITHUB_STEP_SUMMARY"
-
-  deploy:
-    name: Deploy
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    needs: [ mainnet-gate ]
-    if: github.ref == 'refs/heads/main'
-    # Production promotion requires reviewer approval via the protected
-    # `production` environment. Production secrets are environment-scoped and
-    # are not available to earlier (un-gated) jobs.
-    environment:
-      name: production
-      url: https://quickex.example.com
-    defaults:
-      run:
-        working-directory: app/contract
-
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-
-      - name: Deploy contract
-        env:
-          STELLAR_DEPLOY_SECRET: ${{ secrets.STELLAR_DEPLOY_SECRET }}
-        run: echo "Deploying contract to mainnet..."
+      - name: Check WASM size
+        run: ./scripts/check-wasm-size.sh

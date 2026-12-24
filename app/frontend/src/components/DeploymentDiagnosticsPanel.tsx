@@ -1,7 +1,11 @@
 "use client";
 
 import { useState } from "react";
-import { getDeploymentInfo, isDiagnosticsPanelVisible } from "@/lib/deployment-info";
+import {
+  getDeploymentInfo,
+  isDiagnosticsPanelVisible,
+  sanitizePublicUrl,
+} from "@/lib/deployment-info";
 
 // ---------------------------------------------------------------------------
 // Types
@@ -58,6 +62,13 @@ export function DeploymentDiagnosticsPanel() {
   // Guard: hide on mainnet + production Vercel deploy
   if (!isDiagnosticsPanelVisible(info)) return null;
 
+  // Only public build metadata is shown. URLs are stripped of credentials,
+  // query strings and fragments so internal tokens cannot leak.
+  const safeApiUrl = sanitizePublicUrl(info.apiUrl);
+  const safeVercelUrl = info.vercelUrl
+    ? sanitizePublicUrl(`https://${info.vercelUrl}`)
+    : null;
+
   const rows: DiagnosticsRow[] = [
     {
       label: "Branch",
@@ -83,7 +94,7 @@ export function DeploymentDiagnosticsPanel() {
     {
       label: "API URL",
       key: "apiUrl",
-      value: info.apiUrl,
+      value: safeApiUrl,
       mono: true,
     },
     {
@@ -99,7 +110,7 @@ export function DeploymentDiagnosticsPanel() {
     {
       label: "Vercel URL",
       key: "vercelUrl",
-      value: info.vercelUrl ? `https://${info.vercelUrl}` : null,
+      value: safeVercelUrl,
       mono: true,
     },
     {
@@ -123,10 +134,10 @@ export function DeploymentDiagnosticsPanel() {
       branch: info.branch,
       commitSha: info.commitSha,
       deployedAt: info.deployedAt,
-      apiUrl: info.apiUrl,
+      apiUrl: safeApiUrl,
       network: info.network,
       vercelEnv: info.vercelEnv,
-      vercelUrl: info.vercelUrl ? `https://${info.vercelUrl}` : null,
+      vercelUrl: safeVercelUrl,
       contractRegistryVersion: info.contractRegistryVersion,
       appVersion: info.appVersion,
     };

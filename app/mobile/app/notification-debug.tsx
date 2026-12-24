@@ -1,3 +1,4 @@
+import { guardDebugScreen } from '../services/network-switch-guard';
 import React from "react";
 import { Pressable, StyleSheet, Text, View } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
@@ -6,7 +7,7 @@ import { scheduleNotificationSimulation } from "../services/notification-simulat
 import { PUSH_NOTIFICATION_TYPES } from "../types/push-notification";
 import { useTheme } from "../src/theme/ThemeContext";
 
-export default function NotificationDebugScreen() {
+function NotificationDebugScreen() {
   const { theme } = useTheme();
 
   return (
@@ -111,3 +112,5 @@ const styles = StyleSheet.create({
     fontWeight: "700",
   },
 });
+
+export default guardDebugScreen(NotificationDebugScreen);

@@ -10,6 +10,11 @@ This contract provides the foundational privacy and escrow capabilities for the 
 - **Escrow Services**: Secure holding of assets during transactions
 - **Audit Trails**: Maintainable history of privacy state changes
 
+## Contract reference
+
+- Entrypoint API reference: [doc/CONTRACT_ENTRYPOINT_REFERENCE.md](doc/CONTRACT_ENTRYPOINT_REFERENCE.md)
+- Stealth derivation and fixed test vectors: [docs/STEALTH_ADDRESS_DERIVATION.md](docs/STEALTH_ADDRESS_DERIVATION.md)
+
 ## Prerequisites
 
 - Rust 1.70 or higher
@@ -186,28 +191,39 @@ required fields.
 ## Main Flows
 
 ### 1. Deployment & initialisation
+
 1. Deploy the contract WASM.
 2. Call `initialize(admin)` once to set the bootstrap admin.
 3. For production, call `initialize_governance(caller, signers, threshold, timelock_secs)` to activate M-of-N governance before configuring funds or production parameters. Once enabled, privileged changes and upgrades require proposals; direct legacy admin calls are rejected.
 
 ### 2. Deposit → Withdraw (escrow)
+
 1. **Deposit**: Call `deposit(token, amount, owner, salt)` or `deposit_with_commitment(from, token, amount, commitment)`. The owner/from must authorize the token transfer.
 2. Store the returned commitment (or the one you provided) securely; it is required to withdraw.
 3. **Withdraw**: Call `withdraw(_token, amount, _commitment, to, salt)` with `to` as the recipient. The commitment is recomputed from `to`, `amount`, and `salt`; it must match an existing pending escrow. `to` must authorize.
 
 ### 3. Privacy
-- **Boolean**: `set_privacy(owner, enabled)` and `get_privacy(owner)` for on/off privacy.
-- **Level-based**: `enable_privacy(account, level)`, `privacy_status(account)`, `privacy_history(account)` for numeric levels.
+
+Privacy state is a single canonical boolean per account (Issue #862 / SC-W8-01), stored under `DataKey::PrivacyEnabled`. It is impossible for the two call styles below to disagree about the same account.
+
+- **Canonical**: `set_privacy(owner, enabled)` and `get_privacy(owner)`.
+- **Deprecated shim**: `enable_privacy(account, level)` (`level` must be `0` or `1`), `privacy_status(account)`, `privacy_history(account)`. These delegate to the same underlying state and error handling as `set_privacy`/`get_privacy` — prefer the canonical pair for new integrations. Accounts whose state was last written through this deprecated API before the consolidation are transparently migrated onto the canonical key the first time either API touches them.
 
 ### 4. Admin
-- Before multisig bootstrap, legacy admin entrypoints can pause, transfer admin, and upgrade.
-- After bootstrap, use `propose_governance_action`, `approve_governance_proposal`, and `execute_governance_proposal` for privileged changes, signer rotation, and timelocked upgrades. Cancellation requires M-of-N cancellation votes.
-- `activate_emergency_mode(caller)` remains an immediate, irreversible stop callable by the bootstrap admin or any active governance signer.
+
+- `set_paused(caller, new_state)` – pause/unpause (caller must be admin).
+- `propose_admin_transfer(caller, new_admin, delay_secs)` – start a timelocked admin transfer (**Admin only**).
+- `accept_admin_transfer(caller)` – complete a pending admin transfer once its delay has elapsed (must be called by the proposed admin).
+- `cancel_admin_transfer(caller)` – cancel a pending admin transfer (**Admin only**).
+- `get_pending_admin_transfer()` – view the currently pending admin transfer proposal, if any.
+- `upgrade(caller, new_wasm_hash)` – upgrade contract (caller must authorize).
+- `migrate(caller)` – run post-upgrade storage migration steps for the current release.
 - `get_version()` – inspect the stored schema version (`0` means a legacy deployment with no version key yet).
 
 See [governance and compatibility guarantees](docs/GOVERNANCE_AND_COMPATIBILITY.md) for stable error codes, signer rotation, upgrade cancellation, and CI resource budgets.
 
 ### 5. Read-only queries
+
 - `get_commitment_state(commitment)` – escrow status (Pending/Spent/Expired).
 - `verify_proof_view(amount, salt, owner)` – verify withdrawal params without submitting a tx.
 - `get_escrow_details(commitment)` – full escrow entry.
@@ -226,10 +242,12 @@ The contract uses persistent storage with the following structure:
 - `DataKey::EscrowCounter` - Tracks the number of escrows created
 - `DataKey::Admin` - Stores the admin address
 - `DataKey::Paused` - Stores the paused state of the contract
-- `DataKey::PrivacyLevel(Address)` - Stores privacy level for each account
-- `DataKey::PrivacyHistory(Address)` - Stores privacy history for each account
+- `DataKey::PrivacyEnabled(Address)` - Canonical boolean privacy state for each account (single source of truth)
+- `DataKey::PrivacyLevel(Address)` - Deprecated numeric privacy level; read-only migration fallback
+- `DataKey::PrivacyHistory(Address)` - Append-only audit history from the deprecated `enable_privacy` shim
 
 The `EscrowEntry` struct contains:
+
 - `token: Address` - The token address
 - `amount: i128` - The escrowed amount
 - `owner: Address` - The owner of the escrow
@@ -237,15 +255,18 @@ The `EscrowEntry` struct contains:
 - `created_at: u64` - The ledger timestamp when created
 
 Helper functions:
+
 - `put_escrow(env: &Env, commitment: &Bytes, entry: &EscrowEntry)` - Store an escrow entry
 - `get_escrow(env: &Env, commitment: &Bytes)` - Retrieve an escrow entry
 - `has_escrow(env: &Env, commitment: &Bytes)` - Check if an escrow entry exists
 
 ### Privacy Management
 
-- `enable_privacy(account: Address, level: u32)` - Enable privacy for an account
-- `privacy_status(account: Address)` - Get privacy status for an account
-- `privacy_history(account: Address)` - Get privacy change history
+- `set_privacy(owner: Address, enabled: bool)` - Canonical entrypoint; enable/disable privacy for an account
+- `get_privacy(owner: Address)` - Canonical entrypoint; get current privacy state for an account
+- `enable_privacy(account: Address, privacy_level: u32)` - Deprecated shim (`privacy_level` must be `0` or `1`); delegates to `set_privacy`
+- `privacy_status(account: Address)` - Deprecated shim; get canonical privacy state as `Option<u32>`
+- `privacy_history(account: Address)` - Deprecated audit history of levels requested via `enable_privacy`
 
 ### Escrow
 
@@ -269,4 +290,121 @@ See [docs/ZK-PROOF-SPEC.md](docs/ZK-PROOF-SPEC.md) for the byte-level format and
 
 ### Overview
 
-The amount commitment functions provide a **placeholder** for X-Ray privacy shielded flows. These use KECCAK256-based deterministic commitments for optimal security.
+The amount commitment functions provide a **placeholder** for X-Ray privacy shielded flows. These are deterministic SHA256-based commitments without real zero-knowledge guarantees. Future versions will integrate actual ZK proofs.
+
+### Use Cases
+
+- **Shielding transaction amounts** before full ZK integration
+- **API shape validation** for frontend and backend clients
+- **Audit trail commitments** to record hidden values without exposing them
+
+### Serialization Format
+
+Commitments are computed as `SHA256(owner_bytes || amount_bytes || salt_bytes)`:
+
+| Component | Size        | Format                 | Description               |
+| --------- | ----------- | ---------------------- | ------------------------- |
+| Owner     | Variable    | XDR-serialized Address | Soroban address bytes     |
+| Amount    | 16 bytes    | Big-endian i128        | Transaction amount value  |
+| Salt      | 0-256 bytes | Raw bytes              | Randomness for uniqueness |
+
+**Result**: 32-byte SHA256 hash
+
+### API Examples
+
+#### Create a Commitment
+
+```rust
+use soroban_sdk::{Address, Bytes, contract, contractimpl};
+
+let owner = Address::from_string(&env, &"GXXXXX...");  // Owner's address
+let amount = 1_500_000i128;                            // Amount in stroops
+let salt = Bytes::from_slice(&env, &[42, 13, 99]);    // Random bytes
+
+// Generate commitment
+let commitment = client.create_amount_commitment(&owner, &amount, &salt);
+// Result: 32-byte hash
+
+// Store or transmit commitment (e.g., in transaction metadata)
+```
+
+#### Verify a Commitment
+
+```rust
+// Later, verify the commitment against claimed values
+let is_valid = client.verify_amount_commitment(&commitment, &owner, &amount, &salt);
+
+if is_valid {
+    // Commitment matches; amount was not tampered with
+    println!("Commitment verified!");
+} else {
+    // Mismatch: amount, salt, or owner was modified
+    println!("Commitment invalid!");
+}
+```
+
+#### Handling Tampering
+
+```rust
+// If any component is modified, verification fails
+let wrong_amount = amount + 1;
+assert!(!client.verify_amount_commitment(&commitment, &owner, &wrong_amount, &salt));
+
+let modified_salt = Bytes::from_slice(&env, &[42, 13, 100]);
+assert!(!client.verify_amount_commitment(&commitment, &owner, &amount, &modified_salt));
+
+let other_owner = Address::generate(&env);
+assert!(!client.verify_amount_commitment(&commitment, &other_owner, &amount, &salt));
+```
+
+### Constraints & Limitations
+
+- **No confidentiality**: Commitments are deterministic hashes, not ZK proofs. Do not rely on them for privacy.
+- **Maximum salt length**: 256 bytes to prevent resource exhaustion.
+- **Non-negative amounts**: Negative amounts will panic; validate client-side.
+- **Deterministic only**: Same inputs always produce identical commits; useful for audits but no hiding.
+- **Not production-grade privacy**: Mark this feature as "experimental" in UX; full privacy requires ZK integration.
+
+## View Functions (Read-Only RPC Calls)
+
+### Check Commitment State
+
+```bash
+stellar contract invoke \
+  --id <CONTRACT_ID> \
+  --fn get_commitment_state \
+  -- \
+  --commitment <COMMITMENT_HASH>
+```
+
+### Verify Proof Before Withdrawal
+
+```bash
+stellar contract invoke \
+  --id <CONTRACT_ID> \
+  --fn verify_proof_view \
+  -- \
+  --amount 1000000 \
+  --salt <SALT_BYTES> \
+  --owner <ADDRESS>
+```
+
+### Get Full Escrow Details
+
+```bash
+soroban contract invoke \
+  --id <CONTRACT_ID> \
+  --fn get_escrow_details \
+  -- \
+  --commitment <COMMITMENT_HASH>
+```
+
+### Roadmap
+
+1. **Current (v0.1)**: Deterministic SHA256 commitments
+2. **Future (v0.2)**: Pedersen commitments with proper range proofs
+3. **Target (v1.0)**: Full zero-knowledge privacy via Zether or Circom
+
+```
+
+```

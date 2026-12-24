@@ -212,3 +212,85 @@ fn approved_upgrade_still_requires_an_active_window() {
         .unwrap()
         .executed);
 }
+
+#[test]
+fn proposal_executes_inside_grace_window() {
+    let ctx = setup();
+    let first = ctx.signers.get(0).unwrap();
+    let second = ctx.signers.get(1).unwrap();
+    let proposal_id = ctx.client.propose_governance_action(
+        &first,
+        &GovernanceAction::SetFeeConfig(FeeConfig { fee_bps: 275 }),
+    );
+    ctx.client
+        .approve_governance_proposal(&second, &proposal_id);
+    advance_to_execution(&ctx, proposal_id);
+    ctx.env.ledger().with_mut(|ledger| {
+        ledger.timestamp += 1;
+    });
+
+    ctx.client.execute_governance_proposal(&proposal_id);
+    assert_eq!(ctx.client.get_fee_config().fee_bps, 275);
+}
+
+#[test]
+fn proposal_rejected_one_second_past_expiry() {
+    let ctx = setup();
+    let first = ctx.signers.get(0).unwrap();
+    let second = ctx.signers.get(1).unwrap();
+    let proposal_id = ctx.client.propose_governance_action(
+        &first,
+        &GovernanceAction::SetFeeConfig(FeeConfig { fee_bps: 325 }),
+    );
+    ctx.client
+        .approve_governance_proposal(&second, &proposal_id);
+    let proposal = ctx
+        .client
+        .get_governance_proposal(&proposal_id)
+        .expect("proposal exists");
+    let grace_period_secs = ctx
+        .client
+        .get_governance_config()
+        .grace_period_secs;
+    ctx.env.ledger().with_mut(|ledger| {
+        ledger.timestamp = proposal.execute_after + grace_period_secs + 1;
+    });
+
+    assert_eq!(
+        ctx.client.try_execute_governance_proposal(&proposal_id),
+        Err(Ok(QuickexError::ProposalExpired))
+    );
+    assert_eq!(ctx.client.get_fee_config().fee_bps, 0);
+}
+
+#[test]
+fn signer_rotation_invalidates_pending_proposals() {
+    let ctx = setup();
+    let first = ctx.signers.get(0).unwrap();
+    let second = ctx.signers.get(1).unwrap();
+    let replacement = Address::generate(&ctx.env);
+    let new_signers = soroban_sdk::vec![&ctx.env, second.clone(), replacement.clone()];
+
+    let pending_id = ctx.client.propose_governance_action(
+        &first,
+        &GovernanceAction::SetFeeConfig(FeeConfig { fee_bps: 600 }),
+    );
+    ctx.client
+        .approve_governance_proposal(&second, &pending_id);
+
+    let rotation_id = ctx.client.propose_governance_action(
+        &first,
+        &GovernanceAction::RotateSigners(new_signers, 2),
+    );
+    ctx.client
+        .approve_governance_proposal(&second, &rotation_id);
+    advance_to_execution(&ctx, rotation_id);
+    ctx.client.execute_governance_proposal(&rotation_id);
+
+    advance_to_execution(&ctx, pending_id);
+    assert_eq!(
+        ctx.client.try_execute_governance_proposal(&pending_id),
+        Err(Ok(QuickexError::ProposalInvalidated))
+    );
+    assert_eq!(ctx.client.get_fee_config().fee_bps, 0);
+}

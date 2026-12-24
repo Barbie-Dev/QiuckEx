@@ -23,6 +23,37 @@ export const envSchema = Joi.object({
     .optional()
     .description("Application release version string"),
 
+  MOBILE_MIN_SUPPORTED_VERSION: Joi.string()
+    .empty("")
+    .default("1.0.0")
+    .description("Minimum mobile app version allowed to use the API"),
+
+  MOBILE_RECOMMENDED_VERSION: Joi.string()
+    .empty("")
+    .default("1.0.0")
+    .description("Mobile app version that should trigger a soft upgrade prompt"),
+
+  MOBILE_LATEST_VERSION: Joi.string()
+    .empty("")
+    .default("1.0.0")
+    .description("Latest mobile app version available in stores"),
+
+  MOBILE_IOS_STORE_URL: Joi.string()
+    .uri({ scheme: ["http", "https"] })
+    .empty("")
+    .default("https://apps.apple.com/app/quickex")
+    .description("iOS App Store URL for mobile upgrades"),
+
+  MOBILE_ANDROID_STORE_URL: Joi.string()
+    .empty("")
+    .default("market://details?id=com.pulsefy.quickex")
+    .description("Android Play Store URL for mobile upgrades"),
+
+  MOBILE_RELEASE_NOTES: Joi.string()
+    .empty("")
+    .default("")
+    .description("Pipe-separated mobile release notes for upgrade prompts"),
+
   ROUTER_CONTRACT_ID: Joi.string()
     .empty("")
     .optional()
@@ -32,6 +63,23 @@ export const envSchema = Joi.object({
     .empty("")
     .optional()
     .description("Comma-separated list of pre-allowed token addresses"),
+
+  ANCHOR_DIRECTORY_JSON: Joi.string()
+    .empty("")
+    .optional()
+    .description(
+      "JSON array of configured anchor domains and supported country codes",
+    ),
+
+  ANCHOR_WEBHOOK_SECRETS: Joi.string()
+    .empty("")
+    .optional()
+    .description("JSON mapping of anchor domains to their webhook secrets"),
+
+  ANCHOR_WEBHOOK_SECRET: Joi.string()
+    .empty("")
+    .optional()
+    .description("Default webhook secret for anchors without a specific secret"),
 
   STELLAR_NETWORK_PASSPHRASE: Joi.string()
     .empty("")
@@ -139,6 +187,20 @@ export const envSchema = Joi.object({
     .default(3)
     .description("Max retry attempts for transient Soroban RPC failures"),
 
+  HORIZON_REQUEST_TIMEOUT_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .default(10000)
+    .description("Timeout in milliseconds for outbound Horizon requests made by HorizonService"),
+
+  SCAM_ALERTS_FETCH_TIMEOUT_MS: Joi.number()
+    .integer()
+    .min(100)
+    .default(3000)
+    .description(
+      "Timeout in milliseconds for scam-alerts external blocklist fetches",
+    ),
+
   STELLAR_EXPLORER_URL: Joi.string()
     .uri({ scheme: ["http", "https"] })
     .optional()
@@ -196,6 +258,13 @@ export const envSchema = Joi.object({
     .optional()
     .description("Max usernames per wallet (optional; omit for no limit)"),
 
+  // Key rotation activation delay in ms (default 24h). Cancellation is allowed until it elapses.
+  KEY_ROTATION_ACTIVATION_DELAY_MS: Joi.number()
+    .integer()
+    .min(0)
+    .optional()
+    .description("Key rotation activation delay in milliseconds (default 86400000)"),
+
   // Cache configuration for transactions
   CACHE_MAX_ITEMS: Joi.number()
     .integer()
@@ -224,6 +293,14 @@ export const envSchema = Joi.object({
     .uri({ scheme: ["http", "https"] })
     .default("https://app.quickex.io")
     .description("Fallback frontend URL for unknown branches"),
+
+  // GitHub branch/PR deployment metadata sync (BE-60)
+  GITHUB_WEBHOOK_SECRET: Joi.string()
+    .empty("")
+    .optional()
+    .description(
+      "Secret used to verify GitHub webhook signatures (X-Hub-Signature-256). When unset, the deployment webhook endpoint returns 503.",
+    ),
 
   FEATURE_FLAGS_BOOTSTRAP_JSON: Joi.string()
     .empty("")
@@ -286,6 +363,45 @@ export const envSchema = Joi.object({
     .default(50)
     .description(
       "Max records per entity type processed per reconciliation run",
+    ),
+
+  // Scheduled reconciliation run + drift alerting (BE-124)
+  RECONCILIATION_ENABLED: Joi.boolean()
+    .default(true)
+    .description("Enable the scheduled reconciliation worker (BE-124)"),
+
+  // Optional module selection (#1061) — see config/optional-modules.ts
+  ENABLE_RECONCILIATION_MODULE: Joi.boolean()
+    .default(true)
+    .description("Import ReconciliationModule (cannot be false yet: other modules import it)"),
+  ENABLE_NOTIFICATIONS_MODULE: Joi.boolean()
+    .default(true)
+    .description("Import NotificationsModule (cannot be false yet: other modules import it)"),
+  ENABLE_DEVELOPER_MODULE: Joi.boolean()
+    .default(true)
+    .description("Import DeveloperModule (developer portal endpoints)"),
+  RECONCILIATION_CRON_EXPRESSION: Joi.string()
+    .default("*/5 * * * *")
+    .description("Cron expression for scheduled reconciliation runs (BE-124)"),
+  RECONCILIATION_DRIFT_COUNT_THRESHOLD: Joi.number()
+    .integer()
+    .min(0)
+    .default(5)
+    .description(
+      "Payment count discrepancy that raises a drift alert when exceeded (BE-124)",
+    ),
+  RECONCILIATION_DRIFT_AMOUNT_THRESHOLD_STROOPS: Joi.string()
+    .empty("")
+    .default("0")
+    .description(
+      "Payment amount discrepancy (in stroops) that raises a drift alert when exceeded (BE-124)",
+    ),
+  RECONCILIATION_CONSECUTIVE_FAILURE_ALERT_THRESHOLD: Joi.number()
+    .integer()
+    .min(1)
+    .default(3)
+    .description(
+      "Consecutive failed or skipped reconciliation runs that raise an alert (BE-124)",
     ),
 
   // Rate limiting — optional bcrypt-hashed API keys (comma-separated)
@@ -362,10 +478,94 @@ export const envSchema = Joi.object({
     .default(60000)
     .description("Webhook traffic sustained window in milliseconds"),
 
+  RATE_LIMIT_TIER_PUBLIC_READ_BURST_LIMIT: Joi.number()
+    .integer()
+    .min(1)
+    .default(20)
+    .description("Tier: public-read burst request limit"),
+  RATE_LIMIT_TIER_PUBLIC_READ_BURST_TTL_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .default(10000)
+    .description("Tier: public-read burst window in milliseconds"),
+  RATE_LIMIT_TIER_PUBLIC_READ_SUSTAINED_LIMIT: Joi.number()
+    .integer()
+    .min(1)
+    .default(60)
+    .description("Tier: public-read sustained request limit"),
+  RATE_LIMIT_TIER_PUBLIC_READ_SUSTAINED_TTL_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .default(60000)
+    .description("Tier: public-read sustained window in milliseconds"),
+
+  RATE_LIMIT_TIER_SEARCH_BURST_LIMIT: Joi.number()
+    .integer()
+    .min(1)
+    .default(10)
+    .description("Tier: search burst request limit"),
+  RATE_LIMIT_TIER_SEARCH_BURST_TTL_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .default(10000)
+    .description("Tier: search burst window in milliseconds"),
+  RATE_LIMIT_TIER_SEARCH_SUSTAINED_LIMIT: Joi.number()
+    .integer()
+    .min(1)
+    .default(30)
+    .description("Tier: search sustained request limit"),
+  RATE_LIMIT_TIER_SEARCH_SUSTAINED_TTL_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .default(60000)
+    .description("Tier: search sustained window in milliseconds"),
+
+  RATE_LIMIT_TIER_MUTATION_BURST_LIMIT: Joi.number()
+    .integer()
+    .min(1)
+    .default(15)
+    .description("Tier: mutation burst request limit"),
+  RATE_LIMIT_TIER_MUTATION_BURST_TTL_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .default(10000)
+    .description("Tier: mutation burst window in milliseconds"),
+  RATE_LIMIT_TIER_MUTATION_SUSTAINED_LIMIT: Joi.number()
+    .integer()
+    .min(1)
+    .default(45)
+    .description("Tier: mutation sustained request limit"),
+  RATE_LIMIT_TIER_MUTATION_SUSTAINED_TTL_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .default(60000)
+    .description("Tier: mutation sustained window in milliseconds"),
+
+  RATE_LIMIT_TIER_EXPORT_BURST_LIMIT: Joi.number()
+    .integer()
+    .min(1)
+    .default(3)
+    .description("Tier: export burst request limit"),
+  RATE_LIMIT_TIER_EXPORT_BURST_TTL_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .default(10000)
+    .description("Tier: export burst window in milliseconds"),
+  RATE_LIMIT_TIER_EXPORT_SUSTAINED_LIMIT: Joi.number()
+    .integer()
+    .min(1)
+    .default(10)
+    .description("Tier: export sustained request limit"),
+  RATE_LIMIT_TIER_EXPORT_SUSTAINED_TTL_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .default(60000)
+    .description("Tier: export sustained window in milliseconds"),
+
   RATE_LIMIT_KEY_ORDER: Joi.string()
-    .default("user_id,api_key,ip")
+    .default("api_key,user_id,ip")
     .description(
-      "Preferred key order for rate-limit identity. Allowed values: user_id,api_key,ip",
+      "Preferred key order for rate-limit identity. Allowed values: api_key,user_id,ip",
     ),
 
   RATE_LIMIT_PROFILE: Joi.string()
@@ -488,14 +688,53 @@ export const envSchema = Joi.object({
     .default(false)
     .description("Admin override to disable lag guard temporarily (for emergencies)"),
 
+  // ── Indexer lag alerting (issue #743) ────────────────────────────────────
+  INDEXER_LAG_WARN_LEDGERS: Joi.number()
+    .integer()
+    .min(1)
+    .default(10)
+    .description("Lag in ledgers that raises a warning and marks data as stale"),
+  INDEXER_LAG_CRITICAL_LEDGERS: Joi.number()
+    .integer()
+    .min(1)
+    .default(20)
+    .description("Lag in ledgers that raises a critical alert"),
+  INDEXER_LAG_SUSTAINED_MS: Joi.number()
+    .integer()
+    .min(0)
+    .default(120000)
+    .description("How long a lag level must persist before the alert state changes (hysteresis)"),
+  // ── Ingestion Lag Health Guard ─────────────────────────────────────────────
+  INGESTION_LAG_THRESHOLD_SECONDS: Joi.number()
+    .integer()
+    .min(1)
+    .default(300)
+    .description(
+      "Maximum allowed age of the newest ingestion cursor in seconds before /ready reports degraded",
+    ),
+
+  // ── Dead Letter Queue Monitor ────────────────────────────────────────────
+  DLQ_MONITOR_ENABLED: Joi.boolean()
+    .default(true)
+    .description("Whether the dead letter queue depth/age monitor is enabled"),
+  DLQ_ALERT_DEPTH_THRESHOLD: Joi.number()
+    .integer()
+    .min(1)
+    .default(50)
+    .description("Dead letter queue depth (per job type) that triggers an alert"),
+  DLQ_ALERT_AGE_THRESHOLD_MS: Joi.number()
+    .integer()
+    .min(1000)
+    .default(3600000)
+    .description("Age in ms of the oldest dead-lettered job (per job type) that triggers an alert"),
+
   // ── Abuse Signal Configuration ──────────────────────────────────────────
   ABUSE_SIGNAL_RETENTION_DAYS: Joi.number()
     .integer()
     .min(1)
     .max(365)
     .default(90)
-    .description("Days to retain abuse signals before auto-pruning"),
-  ABUSE_SIGNAL_SCORE_THRESHOLD: Joi.number()
+    .description("Days to retain abuse signals before auto-pruning"),  ABUSE_SIGNAL_SCORE_THRESHOLD: Joi.number()
     .integer()
     .min(0)
     .max(100)
@@ -513,6 +752,26 @@ export const envSchema = Joi.object({
     .default("")
     .description("Comma-separated usernames blocked from marketplace listings"),
 
+  // ── Idempotency Keys (BE-109) ───────────────────────────────────────────
+  IDEMPOTENCY_RETENTION_HOURS: Joi.number()
+    .integer()
+    .min(1)
+    .max(168)
+    .default(24)
+    .description(
+      "How long completed Idempotency-Key records are retained before expiry",
+    ),
+
+  // ── API Key Rotation Overlap (BE-118) ───────────────────────────────────
+  API_KEY_ROTATION_OVERLAP_HOURS: Joi.number()
+    .integer()
+    .min(1)
+    .max(720)
+    .default(24)
+    .description(
+      "Overlap window in hours during which a rotated API key's previous hash remains valid",
+    ),
+
   PREVIEW_INACTIVITY_THRESHOLD_MS: Joi.number()
     .integer()
     .min(0)
@@ -524,55 +783,103 @@ export const envSchema = Joi.object({
     .default(14 * 24 * 60 * 60 * 1000)
     .description("Maximum age before branch preview auto-expiry"),
 
-  // ── Compatibility Gate ──────────────────────────────────────────────────
-  COMPATIBILITY_BASELINE_PATH: Joi.string()
+  // ── SEP-24 Polling ────────────────────────────────────────────────────────
+  SEP24_STUCK_THRESHOLD_MS: Joi.number()
+    .integer()
+    .min(60000)
+    .default(3600000)
+    .description("Age (ms) after which an in-flight SEP-24 transaction is flagged as stuck (default: 1 hour)"),
+
+  SEP24_MAX_POLL_FAILURES: Joi.number()
+    .integer()
+    .min(1)
+    .max(20)
+    .default(5)
+    .description("Max consecutive poll failures before removing a transaction from the poll queue"),
+
+  SEP24_POLL_BATCH_SIZE: Joi.number()
+    .integer()
+    .min(1)
+    .max(200)
+    .default(50)
+    .description("Max SEP-24 transactions to process per poll cycle"),
+
+  // ── Export artifact storage (BE-102) ─────────────────────────────────────
+  EXPORT_ARTIFACT_TTL_HOURS: Joi.number()
+    .integer()
+    .min(1)
+    .max(720)
+    .default(24)
+    .description(
+      "How long export artifacts are retained in object storage before cleanup (hours, default: 24)",
+    ),
+
+  EXPORT_DOWNLOAD_SECRET: Joi.string()
+    .min(32)
+    .default("change-me-in-production-export-download-secret-32chars")
+    .description(
+      "HMAC-SHA256 secret used to sign and verify export download tokens. " +
+        "Must be at least 32 characters. Rotate by cycling this value.",
+    ),
+
+  // ---------------------------------------------------------------------------
+  // OpenTelemetry distributed tracing (BE-113; optional, defaults to enabled)
+  // ---------------------------------------------------------------------------
+
+  OTEL_ENABLED: Joi.boolean()
+    .optional()
+    .description(
+      "Enable OpenTelemetry tracing. Defaults to true, except NODE_ENV=test.",
+    ),
+
+  OTEL_SERVICE_NAME: Joi.string()
+    .empty("")
+    .default("quickex-backend")
+    .description("Service name reported on traces (service.name resource attribute)"),
+
+  OTEL_SERVICE_VERSION: Joi.string()
+    .empty("")
+    .optional()
+    .description("Service version reported on traces; falls back to APP_VERSION"),
+
+  OTEL_ENVIRONMENT: Joi.string()
+    .empty("")
+    .optional()
+    .description("deployment.environment.name resource attribute; falls back to NODE_ENV"),
+
+  OTEL_EXPORTER_OTLP_ENDPOINT: Joi.string()
+    .uri({ scheme: ["http", "https"] })
     .empty("")
     .optional()
     .description(
-      "Filesystem path to the compatibility baseline artifact used by the compatibility gate",
+      "Base OTLP endpoint; /v1/traces is appended. Default: http://localhost:4318/v1/traces",
     ),
-  COMPATIBILITY_OVERRIDE_ALLOWLIST: Joi.string()
+
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT: Joi.string()
+    .uri({ scheme: ["http", "https"] })
     .empty("")
     .optional()
+    .description("Full OTLP/HTTP traces endpoint; overrides OTEL_EXPORTER_OTLP_ENDPOINT"),
+
+  OTEL_TRACE_SAMPLE_RATE: Joi.number()
+    .min(0)
+    .max(1)
+    .default(0.1)
     .description(
-      "Comma-separated list of identities permitted to override compatibility gate failures",
-    ),
-  COMPATIBILITY_GATE_MODE: Joi.string()
-    .valid("enforce", "warn", "off")
-    .default("enforce")
-    .description(
-      "Compatibility gate enforcement mode: 'enforce' blocks incompatible changes, 'warn' logs only, 'off' disables the gate",
+      "Root span sampling ratio (0.0-1.0). Kept low by default to keep tracing overhead acceptable under load.",
     ),
 
-  // ── Background Job Retention ───────────────────────────────────────────
-  JOB_RETENTION_DAYS: Joi.number()
-    .integer()
-    .min(1)
-    .default(30)
-    .description(
-      "Retention window in days for completed (terminal) background job records. " +
-        "Jobs older than this are removed by the bounded, paginated cleanup; " +
-        "active jobs and audit-required records are always preserved.",
-    ),
-  JOB_RETENTION_CLEANUP_BATCH_SIZE: Joi.number()
-    .integer()
-    .min(1)
-    .max(1000)
-    .default(100)
-    .description(
-      "Maximum number of terminal job records deleted per cleanup page. " +
-        "Cleanup is idempotent and paginated so large backlogs are drained in bounded batches.",
-    ),
+  OTEL_DEBUG: Joi.boolean()
+    .default(false)
+    .description("Enable verbose OpenTelemetry SDK diagnostic logging"),
 
-  // ── Webhook Payload Limits ─────────────────────────────────────────────
-  WEBHOOK_MAX_PAYLOAD_BYTES: Joi.number()
-    .integer()
-    .min(1)
-    .default(262144)
+  // ---------------------------------------------------------------------------
+  // Stealth privacy debug endpoints (#1215; disabled by default, non-prod only)
+  // ---------------------------------------------------------------------------
+  PRIVACY_DEBUG_ENDPOINTS_ENABLED: Joi.boolean()
+    .default(false)
     .description(
-      "Maximum serialized size in bytes of a webhook event payload. " +
-        "Events exceeding this bound are rejected before enqueue (never partially sent) " +
-        "and surface a stable, observable oversized-payload failure.",
+      "Explicit opt-in flag to enable local/dev-only stealth privacy debug endpoints (/privacy/derive-shared-secret and /privacy/decrypt-recipient). Ignored and blocked in production.",
     ),
 });
 
@@ -583,8 +890,17 @@ export interface EnvConfig {
   PORT: number;
   API_BASE_URL?: string;
   APP_VERSION?: string;
+  MOBILE_MIN_SUPPORTED_VERSION: string;
+  MOBILE_RECOMMENDED_VERSION: string;
+  MOBILE_LATEST_VERSION: string;
+  MOBILE_IOS_STORE_URL: string;
+  MOBILE_ANDROID_STORE_URL: string;
+  MOBILE_RELEASE_NOTES: string;
   ROUTER_CONTRACT_ID?: string;
   ALLOWED_TOKENS?: string;
+  ANCHOR_DIRECTORY_JSON?: string;
+  ANCHOR_WEBHOOK_SECRETS?: string;
+  ANCHOR_WEBHOOK_SECRET?: string;
   STELLAR_NETWORK_PASSPHRASE?: string;
   NETWORK: "testnet" | "mainnet";
   STELLAR_NETWORK?: "testnet" | "mainnet";
@@ -596,9 +912,8 @@ export interface EnvConfig {
   SOROBAN_RPC_URLS?: string;
   SOROBAN_RPC_TIMEOUT_MS: number;
   SOROBAN_RPC_MAX_RETRIES: number;
-  HORIZON_TIMEOUT_MS: number;
-  SUPABASE_TIMEOUT_MS: number;
-  REDIS_TIMEOUT_MS: number;
+  HORIZON_REQUEST_TIMEOUT_MS: number;
+  SCAM_ALERTS_FETCH_TIMEOUT_MS: number;
   STELLAR_EXPLORER_URL?: string;
   STELLAR_SECRET_KEY?: string;
   STELLAR_PUBLIC_KEY?: string;
@@ -608,6 +923,8 @@ export interface EnvConfig {
   CORS_ALLOWED_ORIGINS?: string;
   CORS_VERCEL_PROJECT?: string;
   MAX_USERNAMES_PER_WALLET?: number;
+  KEY_ROTATION_ACTIVATION_DELAY_MS?: number;
+  GITHUB_WEBHOOK_SECRET?: string;
   CACHE_MAX_ITEMS: number;
   CACHE_TTL_MS: number;
   FEATURE_FLAGS_CACHE_TTL_MS: number;
@@ -619,6 +936,14 @@ export interface EnvConfig {
   SENDGRID_FROM_EMAIL?: string;
   EXPO_ACCESS_TOKEN?: string;
   RECONCILIATION_BATCH_SIZE: number;
+  RECONCILIATION_ENABLED: boolean;
+  ENABLE_RECONCILIATION_MODULE: boolean;
+  ENABLE_NOTIFICATIONS_MODULE: boolean;
+  ENABLE_DEVELOPER_MODULE: boolean;
+  RECONCILIATION_CRON_EXPRESSION: string;
+  RECONCILIATION_DRIFT_COUNT_THRESHOLD: number;
+  RECONCILIATION_DRIFT_AMOUNT_THRESHOLD_STROOPS: string;
+  RECONCILIATION_CONSECUTIVE_FAILURE_ALERT_THRESHOLD: number;
   API_KEYS?: string;
   RATE_LIMIT_PUBLIC_BURST_LIMIT: number;
   RATE_LIMIT_PUBLIC_BURST_TTL_MS: number;
@@ -632,6 +957,22 @@ export interface EnvConfig {
   RATE_LIMIT_WEBHOOKS_BURST_TTL_MS: number;
   RATE_LIMIT_WEBHOOKS_SUSTAINED_LIMIT: number;
   RATE_LIMIT_WEBHOOKS_SUSTAINED_TTL_MS: number;
+  RATE_LIMIT_TIER_PUBLIC_READ_BURST_LIMIT: number;
+  RATE_LIMIT_TIER_PUBLIC_READ_BURST_TTL_MS: number;
+  RATE_LIMIT_TIER_PUBLIC_READ_SUSTAINED_LIMIT: number;
+  RATE_LIMIT_TIER_PUBLIC_READ_SUSTAINED_TTL_MS: number;
+  RATE_LIMIT_TIER_SEARCH_BURST_LIMIT: number;
+  RATE_LIMIT_TIER_SEARCH_BURST_TTL_MS: number;
+  RATE_LIMIT_TIER_SEARCH_SUSTAINED_LIMIT: number;
+  RATE_LIMIT_TIER_SEARCH_SUSTAINED_TTL_MS: number;
+  RATE_LIMIT_TIER_MUTATION_BURST_LIMIT: number;
+  RATE_LIMIT_TIER_MUTATION_BURST_TTL_MS: number;
+  RATE_LIMIT_TIER_MUTATION_SUSTAINED_LIMIT: number;
+  RATE_LIMIT_TIER_MUTATION_SUSTAINED_TTL_MS: number;
+  RATE_LIMIT_TIER_EXPORT_BURST_LIMIT: number;
+  RATE_LIMIT_TIER_EXPORT_BURST_TTL_MS: number;
+  RATE_LIMIT_TIER_EXPORT_SUSTAINED_LIMIT: number;
+  RATE_LIMIT_TIER_EXPORT_SUSTAINED_TTL_MS: number;
   RATE_LIMIT_KEY_ORDER: string;
   RATE_LIMIT_PROFILE?: "local" | "preview" | "staging" | "production" | "testnet";
   RATE_LIMIT_ALLOWLIST_CIDRS?: string;
@@ -654,16 +995,33 @@ export interface EnvConfig {
   INDEXER_LAG_THRESHOLD_LEDGERS: number;
   INDEXER_LAG_GUARD_ENABLED: boolean;
   INDEXER_LAG_GUARD_OVERRIDE: boolean;
+  INDEXER_LAG_WARN_LEDGERS: number;
+  INDEXER_LAG_CRITICAL_LEDGERS: number;
+  INDEXER_LAG_SUSTAINED_MS: number;
+  INGESTION_LAG_THRESHOLD_SECONDS: number;
+  DLQ_MONITOR_ENABLED: boolean;
+  DLQ_ALERT_DEPTH_THRESHOLD: number;
+  DLQ_ALERT_AGE_THRESHOLD_MS: number;
   ABUSE_SIGNAL_RETENTION_DAYS: number;
   ABUSE_SIGNAL_SCORE_THRESHOLD: number;
   ABUSE_SIGNAL_GEO_ENABLED: boolean;
   ABUSE_SIGNAL_HASH_SALT: string;
+  IDEMPOTENCY_RETENTION_HOURS: number;
+  API_KEY_ROTATION_OVERLAP_HOURS: number;
   PREVIEW_INACTIVITY_THRESHOLD_MS: number;
   PREVIEW_MAX_AGE_MS: number;
-  COMPATIBILITY_BASELINE_PATH?: string;
-  COMPATIBILITY_OVERRIDE_ALLOWLIST?: string;
-  COMPATIBILITY_GATE_MODE: "enforce" | "warn" | "off";
-  JOB_RETENTION_DAYS: number;
-  JOB_RETENTION_CLEANUP_BATCH_SIZE: number;
-  WEBHOOK_MAX_PAYLOAD_BYTES: number;
+  SEP24_STUCK_THRESHOLD_MS: number;
+  SEP24_MAX_POLL_FAILURES: number;
+  SEP24_POLL_BATCH_SIZE: number;
+  EXPORT_ARTIFACT_TTL_HOURS: number;
+  EXPORT_DOWNLOAD_SECRET: string;
+  OTEL_ENABLED?: boolean;
+  OTEL_SERVICE_NAME: string;
+  OTEL_SERVICE_VERSION?: string;
+  OTEL_ENVIRONMENT?: string;
+  OTEL_EXPORTER_OTLP_ENDPOINT?: string;
+  OTEL_EXPORTER_OTLP_TRACES_ENDPOINT?: string;
+  OTEL_TRACE_SAMPLE_RATE: number;
+  OTEL_DEBUG: boolean;
+  PRIVACY_DEBUG_ENDPOINTS_ENABLED: boolean;
 }

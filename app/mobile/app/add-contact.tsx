@@ -1,8 +1,10 @@
 import React, { useState } from "react";
+import { StrKey } from "@stellar/stellar-base";
 import { View, Text, TextInput, TouchableOpacity, StyleSheet, Alert, ScrollView } from "react-native";
 import { SafeAreaView } from "react-native-safe-area-context";
 import { useRouter } from "expo-router";
-import { isValidContactAddress, saveContact } from "../services/contacts";
+import { saveContact } from "../services/contacts";
+import { checkContactAddress } from "../services/contact-validation";
 import { TagSelector, ContactTag } from "../components/TagSelector";
 import { useTheme } from "../src/theme/ThemeContext";
 
@@ -11,6 +13,7 @@ export default function AddContactScreen() {
   const [nickname, setNickname] = useState("");
   const [address, setAddress] = useState("");
   const [selectedTags, setSelectedTags] = useState<ContactTag[]>([]);
+  const [memoRequired, setMemoRequired] = useState(false);
   const [saving, setSaving] = useState(false);
   const router = useRouter();
 
@@ -23,26 +26,32 @@ export default function AddContactScreen() {
   }
 
   async function handleSave() {
-    if (!address.trim()) {
+    const trimmedAddress = address.trim();
+    if (!trimmedAddress) {
       Alert.alert("Error", "Address is required");
       return;
     }
     
-    if (!isValidContactAddress(address)) {
-      Alert.alert("Error", "Please enter a valid Stellar wallet address");
+    const check = checkContactAddress(address);
+    if (!check.ok) {
+      Alert.alert(check.code === "SECRET_KEY" ? "Security warning" : "Error", check.message);
+      if (check.code === "SECRET_KEY") setAddress("");
+    if (!StrKey.isValidEd25519PublicKey(trimmedAddress)) {
+      Alert.alert("Error", "Please enter a valid wallet address");
       return;
     }
     
     setSaving(true);
     try {
       await saveContact({
-        address: address.trim(),
+        address: trimmedAddress,
         nickname: nickname.trim() || `Contact_${Date.now()}`,
         tags: selectedTags,
+        memoRequired,
       });
       router.replace("/contacts");
     } catch (e) {
-      Alert.alert("Error", "Failed to save contact");
+      Alert.alert("Error", e instanceof Error ? e.message : "Failed to save contact");
     } finally {
       setSaving(false);
     }
@@ -65,7 +74,7 @@ export default function AddContactScreen() {
         <Text style={[styles.label, { color: theme.textSecondary }]}>Wallet Address *</Text>
         <TextInput
           style={[styles.input, { borderColor: theme.inputBorder, backgroundColor: theme.inputBg, color: theme.inputText }]}
-          placeholder="0x..."
+          placeholder="G..."
           placeholderTextColor={theme.inputPlaceholder}
           value={address}
           onChangeText={setAddress}
@@ -73,6 +82,10 @@ export default function AddContactScreen() {
           autoCorrect={false}
         />
         
+        <TouchableOpacity onPress={() => setMemoRequired(v => !v)} accessibilityRole="checkbox" accessibilityState={{ checked: memoRequired }}>
+          <Text style={[styles.label, { color: theme.textPrimary }]}>{memoRequired ? "[x]" : "[ ]"} Memo required (exchange deposit address)</Text>
+        </TouchableOpacity>
+
         <TagSelector selectedTags={selectedTags} onToggleTag={handleToggleTag} />
         
         <TouchableOpacity

@@ -236,3 +236,114 @@ Operator checklist for this step:
 3. Confirm no secrets or unnecessary personal data were recorded.
 4. On any error code above, resolve the cause and retry with the same
    `Idempotency-Key` only for the same logical decision.
+
+---
+
+## 7. On-chain SAC asset compatibility matrix and deposit bounds
+
+> Issue: #699 — Wire SAC asset compatibility matrix validation into escrow deposit
+> and per-asset fee paths.
+>
+> Source of truth for the on-chain record and enforcement:
+> `app/contract/contracts/quickex/src/storage.rs` (`AssetCompatibility`),
+> `app/contract/contracts/quickex/src/escrow.rs` (`deposit*` paths), and the
+> governance entry points that write the record.
+
+Listing an asset in the backend registry (§1–§3) is necessary but not sufficient
+for the escrow contract to accept it. The contract keeps its own per-token
+compatibility record and validates every deposit against it. Both layers must be
+updated for a new asset.
+
+### 7.1 The `AssetCompatibility` record
+
+`storage.rs` persists one `AssetCompatibility` record per token contract
+address. It is the contract-side allowlist and parameter set for that asset:
+
+| Field | Meaning | Enforcement |
+| --- | --- | --- |
+| `allowed` | Allowlist flag. `false` (or a missing record) means the asset is not accepted. | Checked first on every `deposit*` call; a disabled/unknown asset fails with a deterministic `QuickexError` **before** any state mutation. |
+| `decimals` | Expected Stellar Asset Contract decimal precision for the token. | Validated against the asset's declared precision; unexpected decimals are rejected so amount scaling cannot silently mis-price a deposit. |
+| `min_deposit` | Minimum deposit floor for this asset, in the asset's smallest unit. | Enforced before the escrow is persisted; deposits below the floor are rejected. |
+| `max_deposit` | Maximum deposit cap for this asset, in the asset's smallest unit. | Enforced before the escrow is persisted; deposits above the cap are rejected. |
+| `fee_exempt` | Marks assets that are known to be fee-free on transfer (e.g. native XLM SAC, classic USDC SAC). | Informational for operators; the balance-delta check in §7.3 still runs for every asset. |
+
+Notes:
+
+- A missing record is treated as `allowed = false`. New assets are therefore
+  denied by default until governance writes a record.
+- `min_deposit` and `max_deposit` are expressed in the asset's smallest unit
+  (i.e. already scaled by `10^decimals`). Set `min_deposit = 0` to disable the
+  floor and a large sentinel value to effectively disable the cap.
+- Clawback- and freeze-aware assets are supported: the matrix records the
+  asset's decimals and bounds, and the contract does not assume the token is
+  freely transferable. Operators should still confirm clawback/freeze behaviour
+  during the §1 security review.
+
+### 7.2 How governance sets the record
+
+The `AssetCompatibility` record is written only through the contract's
+governance-gated admin entry points (see [docs/GOVERNANCE.md](GOVERNANCE.md) for
+the sign-off process). There is no permissionless path to enable an asset.
+
+Operator checklist for this step:
+
+1. Complete the backend listing workflow in §1–§3 so the asset is `listed` in
+   `verified_assets`.
+2. Confirm the asset's SAC decimal precision from the issuer's `stellar.toml`
+   and on-chain token metadata.
+3. Agree the `min_deposit` / `max_deposit` bounds with the asset owner and record
+   them in the decision notes (in smallest units).
+4. Submit the governance transaction that writes the `AssetCompatibility` record
+   with `allowed = true`, the verified `decimals`, the agreed bounds, and the
+   appropriate `fee_exempt` flag.
+5. Read back the record and confirm it matches the approved values before
+   announcing support.
+
+To disable an asset, set `allowed = false` (or remove the record) through the
+same governance path. Deposits for that asset then fail deterministically before
+any state mutation. Disabling the on-chain record does **not** replace the
+backend delisting workflow in §5 — perform both.
+
+### 7.3 Deposit-time enforcement
+
+Every `deposit*` function in `escrow.rs` runs the compatibility matrix before
+persisting an escrow, in this order:
+
+1. **Allowlist check** — load the `AssetCompatibility` record for the token
+   contract. If it is missing or `allowed == false`, fail with a deterministic
+   `QuickexError` before any state mutation.
+2. **Decimal validation** — confirm the asset's decimals match the recorded
+   `decimals`. Unexpected precision is rejected.
+3. **Min/max bounds** — reject `amount < min_deposit` and
+   `amount > max_deposit` before the escrow is written.
+4. **Fee-on-transfer / rebasing rejection** — read the contract's token balance
+   *before* the transfer, perform the transfer, then read the balance *after*.
+   The received delta must equal `amount` exactly. If the delta is smaller (a
+   fee-on-transfer token) or otherwise differs (a rebasing token), the deposit is
+   rejected.
+
+Step 4 is what preserves **INV-01 (Conservation of Value)** and **INV-03 (No
+Overpayment)**: an escrow must never record a larger amount than the contract
+actually received. Assets whose transfer semantics cannot guarantee an exact
+balance delta are not compatible and must not be enabled.
+
+Operator checklist for this step:
+
+1. Confirm the asset's `AssetCompatibility` record is present and `allowed`.
+2. Confirm the recorded `decimals` match the token.
+3. Confirm the intended deposit range sits inside `[min_deposit, max_deposit]`.
+4. Confirm the asset is not fee-on-transfer or rebasing; if it is, do not enable
+   it — deposits will be rejected by the balance-delta check.
+
+### 7.4 Compatibility test coverage
+
+The contract test suite in `app/contract/contracts/quickex/src/` covers the
+matrix with integration tests for:
+
+- native XLM SAC,
+- classic USDC SAC,
+- custom 7-decimal assets,
+- a mock fee-on-transfer token (must be rejected by the balance-delta check).
+
+When onboarding a new asset class, add a matching test case before enabling the
+record.

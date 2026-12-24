@@ -1,4 +1,5 @@
 import type { ActivityFeedItem } from '@/hooks/activityFeedApi';
+import { csvLine } from '@/lib/csvExport';
 export type { ActivityFeedItem };
 
 export type ActivityFilterStatus = 'All' | ActivityFeedItem['status'];
@@ -188,31 +189,26 @@ export function filterActivityItems(
 
 /**
  * Convert a list of filtered items to a CSV string.
+ * Cells are escaped against spreadsheet formula injection (see csvExport).
  * Exported columns: Date, Amount, Asset, Status, From, To, Memo, TX Hash
  */
 export function exportToCsv(items: ActivityFeedItem[]): string {
   const HEADERS = ['Date', 'Amount', 'Asset', 'Status', 'From', 'To', 'Memo', 'TX Hash'];
-  const escape = (val: string | null | undefined): string => {
-    const s = val ?? '';
-    // Wrap in quotes if it contains comma, quote, or newline
-    if (/[",\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
-    return s;
-  };
 
   const rows = items.map((item) =>
-    [
-      escape(item.timestamp || item.date),
-      escape(item.amount),
-      escape(item.asset),
-      escape(item.status),
-      escape(item.source),
-      escape(item.destination),
-      escape(item.memo),
-      escape(item.id),
-    ].join(','),
+    csvLine([
+      item.timestamp || item.date,
+      item.amount,
+      item.asset,
+      item.status,
+      item.source,
+      item.destination,
+      item.memo,
+      item.id,
+    ]),
   );
 
-  return [HEADERS.join(','), ...rows].join('\n');
+  return [csvLine(HEADERS), ...rows].join('\n');
 }
 
 /**
