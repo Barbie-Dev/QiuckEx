@@ -5,6 +5,7 @@ import Link from "next/link";
 import { QRPreview } from "@/components/QRPreview";
 import { PaymentWizard } from "@/components/PaymentWizard/PaymentWizard";
 import { NetworkBadge } from "@/components/NetworkBadge";
+import { ServiceStatusBanner } from "@/components/ServiceStatusBanner";
 import { useApi } from "@/hooks/useApi";
 import { getQuickexApiBase } from "@/lib/api";
 import { useFeatureFlag } from "@/contexts/FeatureFlagContext";
@@ -1142,6 +1143,7 @@ export default function Generator() {
       </aside>
 
       <main id="generator-main" className="relative z-10 px-4 sm:px-6 md:px-12 pt-10 md:ml-72">
+        <ServiceStatusBanner className="mb-8 max-w-3xl" />
         <header className="mb-10 sm:mb-16 max-w-3xl">
           <nav
             aria-label="Breadcrumb"
