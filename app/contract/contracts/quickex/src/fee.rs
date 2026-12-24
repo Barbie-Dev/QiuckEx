@@ -169,8 +169,10 @@ pub fn calculate_fee_for_token(env: &Env, token: &Address, amount: i128) -> i128
 ///
 /// When oracle fee config is set, this function REQUIRES a fresh oracle price
 /// to compute the dynamic fee. If the price is stale or unavailable, it returns
-/// [`QuickexError::OracleStalePrice`] or [`QuickexError::OraclePriceUnavailable`]
-/// — it does NOT silently fall back to static basis points.
+/// [`QuickexError::OracleStalePrice`], [`QuickexError::OraclePriceUnavailable`],
+/// or — when sources are registered and too few are fresh/agree —
+/// [`QuickexError::OracleInsufficientSources`]. It does NOT silently fall
+/// back to static basis points on any of these.
 ///
 /// When no oracle config exists, the global static [`FeeConfig`] is used (Ok).
 pub fn calculate_fee_price_aware(
@@ -184,7 +186,7 @@ pub fn calculate_fee_price_aware(
     if storage::get_oracle_fee_config(env).is_some() {
         // Oracle is configured — require a fresh price.
         let oracle_config = storage::get_oracle_fee_config(env).unwrap();
-        let (price_micros, _) = oracle::fetch_price(env, &oracle_config.oracle)?;
+        let (price_micros, _) = oracle::fetch_effective_price(env, &oracle_config.oracle)?;
         if price_micros > 0 {
             let fee = oracle_config
                 .usd_fee_micros

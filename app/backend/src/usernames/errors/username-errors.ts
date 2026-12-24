@@ -15,6 +15,8 @@ export enum UsernameErrorCode {
   CLAIM_INVALID = 'USERNAME_CLAIM_INVALID',
   /** Profile settings conflict (e.g. duplicate or stale write). */
   PROFILE_CONFLICT = 'PROFILE_CONFLICT',
+  /** Profile update used a stale version (INV-21); payload carries the current version. */
+  PROFILE_VERSION_CONFLICT = 'PROFILE_VERSION_CONFLICT',
   /** Profile settings are not owned by the requesting wallet. */
   PROFILE_NOT_OWNED = 'PROFILE_NOT_OWNED',
   /** Profile settings payload is malformed. */

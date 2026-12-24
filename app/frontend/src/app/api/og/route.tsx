@@ -14,11 +14,18 @@
 
 import { ImageResponse } from "next/og";
 import { NextRequest } from "next/server";
+import {
+  GenericOgCard,
+  OG_HEIGHT,
+  OG_WIDTH,
+  ogImageHeaders,
+  parseOgParams,
+} from "@/lib/og/shared";
 
 export const runtime = "edge";
 
-const WIDTH = 1200;
-const HEIGHT = 630;
+const WIDTH = OG_WIDTH;
+const HEIGHT = OG_HEIGHT;
 
 // Brand colours
 const BG = "#0a0a0a";
@@ -37,31 +44,6 @@ interface OgParams {
   amount?: string;
   asset?: string;
   state?: PaymentState;
-}
-
-// ---------------------------------------------------------------------------
-// Sanitisation (edge-safe, no external deps)
-// ---------------------------------------------------------------------------
-
-function sanitizeText(v: string | null, maxLen = 64): string {
-  if (!v) return "";
-  return v.replace(/[^\w\s\-_.#@]/g, "").slice(0, maxLen).trim();
-}
-
-function sanitizeAmount(v: string | null): string {
-  if (!v) return "";
-  const n = parseFloat(v);
-  if (isNaN(n) || n < 0) return "";
-  return n.toLocaleString("en-US", { maximumFractionDigits: 7 });
-}
-
-function sanitizeAsset(v: string | null): string {
-  if (!v) return "XLM";
-  return v.replace(/[^A-Z0-9]/gi, "").slice(0, 12).toUpperCase() || "XLM";
-}
-
-function isValidState(v: string | null): v is PaymentState {
-  return ["ACTIVE", "EXPIRED", "PAID", "REFUNDED", "DRAFT", "UNKNOWN"].includes(v ?? "");
 }
 
 // ---------------------------------------------------------------------------
@@ -105,37 +87,49 @@ function stateLabel(state: PaymentState): string {
 // Route handler
 // ---------------------------------------------------------------------------
 
+function fallbackResponse(): Response {
+  const image = new ImageResponse(<GenericOgCard />, {
+    width: WIDTH,
+    height: HEIGHT,
+  });
+  return new Response(image.body, {
+    status: 200,
+    headers: ogImageHeaders(image.headers),
+  });
+}
+
 export async function GET(req: NextRequest): Promise<Response> {
   const { searchParams } = req.nextUrl;
 
   const rawType = searchParams.get("type") ?? "default";
-  const type: OgType = ["payment", "profile"].includes(rawType)
-    ? (rawType as OgType)
-    : "default";
+  const type: OgType = rawType === "payment" || rawType === "profile" ? rawType : "default";
 
+  const parsed = parseOgParams(searchParams);
   const params: OgParams = {
     type,
-    username: sanitizeText(searchParams.get("username"), 32) || undefined,
-    amount: sanitizeAmount(searchParams.get("amount")) || undefined,
-    asset: sanitizeAsset(searchParams.get("asset")),
-    state: isValidState(searchParams.get("state"))
-      ? (searchParams.get("state") as PaymentState)
-      : "UNKNOWN",
+    username: parsed.username ?? undefined,
+    amount: parsed.amount ?? undefined,
+    asset: parsed.asset,
+    state: parsed.state,
   };
 
-  const image = new ImageResponse(renderImage(params), {
-    width: WIDTH,
-    height: HEIGHT,
-  });
+  // Payment and profile cards need a valid username. Otherwise show the generic card.
+  if ((type === "payment" || type === "profile") && !params.username) {
+    return fallbackResponse();
+  }
 
-  // 1-hour edge cache
-  const headers = new Headers(image.headers);
-  headers.set(
-    "Cache-Control",
-    "public, max-age=3600, s-maxage=3600, stale-while-revalidate=60",
-  );
-
-  return new Response(image.body, { status: image.status, headers });
+  try {
+    const image = new ImageResponse(renderImage(params), {
+      width: WIDTH,
+      height: HEIGHT,
+    });
+    return new Response(image.body, {
+      status: 200,
+      headers: ogImageHeaders(image.headers),
+    });
+  } catch {
+    return fallbackResponse();
+  }
 }
 
 // ---------------------------------------------------------------------------

@@ -18,6 +18,7 @@ import {
   DeploymentArtifactType,
   UploadDeploymentArtifactDto,
 } from './dto/deployment-artifact.dto';
+import { DistributedCronLock } from '../common/locks';
 
 /**
  * Thrown when a production promotion or traffic change is attempted while the
@@ -216,6 +217,7 @@ export class DeploymentArtifactsService {
    * Runs daily; safe to run concurrently across instances since deletes are idempotent.
    */
   @Cron(CronExpression.EVERY_DAY_AT_MIDNIGHT)
+  @DistributedCronLock({ windowMs: 86400000 })
   async cleanupExpired(): Promise<number> {
     const now = new Date().toISOString();
 

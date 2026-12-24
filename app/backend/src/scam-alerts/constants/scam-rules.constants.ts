@@ -198,3 +198,27 @@ export const SCAM_RULES = {
 		recommendation: "ABORT IMMEDIATELY. This recipient is flagged by external security sources.",
 	},
 };
+
+/**
+ * Version of the rule set. Bump it whenever a rule, threshold, pattern or
+ * message changes, so every alert can be traced back to the rules that produced it.
+ */
+export const SCAM_RULES_VERSION = "2026.12.1";
+
+/** Confidence attached to each severity. Fixed mapping, so identical inputs always score the same. */
+export const SEVERITY_CONFIDENCE: Record<ScamSeverity, number> = {
+	[ScamSeverity.CRITICAL]: 95,
+	[ScamSeverity.HIGH]: 80,
+	[ScamSeverity.MEDIUM]: 60,
+	[ScamSeverity.LOW]: 40,
+};
+
+/**
+ * Alerts an allowlist override can never suppress: they reflect confirmed threats
+ * (blocklists, addresses in memos), so a merchant allowlist must not hide them.
+ */
+export const NON_OVERRIDABLE_ALERT_TYPES: readonly ScamAlertType[] = [
+	ScamAlertType.BLACKLISTED_RECIPIENT,
+	ScamAlertType.BLACKLISTED_EXTERNAL,
+	ScamAlertType.EXTERNAL_ADDRESS_IN_MEMO,
+];

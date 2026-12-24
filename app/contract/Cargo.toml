@@ -1,7 +1,13 @@
 [workspace]
 resolver = "2"
+# Only the monolithic `quickex` contract is an authoritative, deployable crate.
+# The standalone `contracts/escrow` crate is intentionally excluded from the
+# workspace so it is never packaged into release WASM artifacts (see #707).
 members = [
-  "contracts/quickex",
+  "contracts/quickex", "contracts/reference_hook",
+]
+exclude = [
+  "contracts/escrow",
 ]
 
 [workspace.dependencies]

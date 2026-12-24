@@ -38,6 +38,151 @@ jobs:
 
       - name: Build WASM
         run: cargo build --release --target wasm32-unknown-unknown
+      - name: Run clippy
+        run: cargo clippy --all-targets --all-features -- -D warnings
+
+      - name: Enforce contract CPU, memory, and storage regression budgets
+        run: cargo test -p quickex bench_core_lifecycle_costs -- --nocapture
+        env:
+          QUICKEX_BENCH_ARTIFACT_DIR: target/quickex-budget-report
+
+      - name: Enforce contract budget regression for worst-case inputs
+        run: cargo test -p quickex bench_worst_case_budget -- --nocapture
+        env:
+          QUICKEX_BENCH_ARTIFACT_DIR: target/quickex-budget-report
+
+      - name: Upload contract budget report
+        if: always()
+        uses: actions/upload-artifact@65c4c4a1ddee5b72f698fdd19549f0f0fb45cf08 # v4.6.0
+        with:
+          name: quickex-contract-budget-report
+          path: app/contract/target/quickex-budget-report/
+          if-no-files-found: ignore
+          retention-days: 7
+
+      # Only the authoritative `quickex` crate is tested here. The standalone
+      # `app/contract/contracts/escrow` crate is deprecated (see docs/adr/) and
+      # is intentionally excluded from the release/test surface.
+      - name: Run tests (authoritative quickex crate only)
+        run: cargo test -p quickex
+
+      - name: Summarize failure
+        if: failure()
+        run: |
+          echo "### :x: Contract test suite failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "See the failed step above for details." >> "$GITHUB_STEP_SUMMARY"
+
+  upgrade-regression:
+    name: Upgrade Regression (Soroban sandbox)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: app/contract
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1f51e5d2b0e9c0f0e6c1a0a0d5e0f0a0c0b0d0e0 # stable
+        with:
+          toolchain: stable
+          targets: wasm32-unknown-unknown
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3 # v2.7.7
+        with:
+          workspaces: "app/contract"
+
+      - name: Build test binary
+        run: cargo test -p quickex --no-run
+
+      # Base deploy -> compatible upgrade (must pass) -> schema-skip upgrade (must fail).
+      - name: Run upgrade regression scenarios
+        timeout-minutes: 3
+        run: cargo test -p quickex upgrade_ -- --nocapture
+
+  security:
+    name: Supply Chain Security
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: app/contract
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1f51e5d2b0e9c0f0e6c1a0a0d5e0f0a0c0b0d0e0 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@f0deed1e0edfc6a9be95417288c0e1099b1eeec3 # v2.7.7
+        with:
+          workspaces: "app/contract"
+
+      - name: Install cargo-deny
+        uses: taiki-e/install-action@a37010ded18ff788be44ed8e51f3c71902cd06ca # v2.48.5
+        with:
+          tool: cargo-deny
+
+      - name: Run cargo-deny (licenses and advisories)
+        run: cargo deny check
+
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@a37010ded18ff788be44ed8e51f3c71902cd06ca # v2.48.5
+        with:
+          tool: cargo-audit
+
+      - name: Run cargo-audit (vulnerability database)
+        run: cargo audit
+
+      - name: Summarize failure
+        if: failure()
+        run: |
+          echo "### :x: Supply chain security job failed" >> "$GITHUB_STEP_SUMMARY"
+          echo "A cargo-deny or cargo-audit finding is blocking the gate." >> "$GITHUB_STEP_SUMMARY"
+
+  # Builds the contract WASM twice, in two independent clean steps, and
+  # compares the sha256 of the raw release artifact. The release profile
+  # (codegen-units = 1, no debug info, symbols stripped, no embedded
+  # timestamps) is already deterministic, so no extra normalization of the
+  # artifact is needed before hashing — see app/contract/Cargo.toml.
+  wasm-reproducibility:
+    name: Verify WASM Reproducibility
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: app/contract
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: stable
+          targets: wasm32v1-none
+
+      - name: Print toolchain versions
+        run: |
+          rustc --version
+          cargo --version
+
+      # Only the authoritative `quickex` crate is built for release. The
+      # deprecated standalone `escrow` crate is excluded via `-p quickex`.
+      - name: Build #1 (clean, authoritative quickex crate)
+        run: |
+          cargo clean
+          cargo build -p quickex --target wasm32v1-none --release
 
       - name: Check WASM size budget
         run: |
@@ -49,3 +194,77 @@ jobs:
             echo "WASM size $SIZE exceeds budget $MAX"
             exit 1
           fi
+          sha=$(sha256sum target/wasm32v1-none/release/quickex.wasm | awk '{print $1}')
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+          echo "Build #1 SHA-256: $sha"
+
+      - name: Build #2 (independent clean build, authoritative quickex crate)
+        run: |
+          cargo clean
+          cargo build -p quickex --target wasm32v1-none --release
+
+      - name: Hash build #2 and compare
+        run: |
+          sha2=$(sha256sum target/wasm32v1-none/release/quickex.wasm | awk '{print $1}')
+          sha1="${{ steps.build1.outputs.sha }}"
+          echo "Build #1 SHA-256: $sha1"
+          echo "Build #2 SHA-256: $sha2"
+          rustc --version
+          cargo --version
+          if [ "$sha1" != "$sha2" ]; then
+            echo "::error::Contract WASM is not reproducible: build #1 ($sha1) != build #2 ($sha2)"
+            {
+              echo "### :x: WASM reproducibility mismatch"
+              echo ""
+              echo "| build | sha256 |"
+              echo "|---|---|"
+              echo "| #1 | \`$sha1\` |"
+              echo "| #2 | \`$sha2\` |"
+              echo ""
+              echo "Toolchain: $(rustc --version), $(cargo --version)"
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          echo "WASM build is reproducible: $sha1"
+
+  mainnet-gate:
+    name: Mainnet Deployment Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    needs: [ test, security, upgrade-regression, wasm-reproducibility ]
+    defaults:
+      run:
+        working-directory: app/contract
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+
+      - name: Set up Node.js
+        uses: actions/setup-node@1d0ff469b7ec7b3cb9d8673fde0c81c44821de2a # v4.2.0
+        with:
+          node-version: 20
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@1f51e5d2b0e9c0f0e6c1a0a0d5e0f0a0c0b0d0e0 # stable
+        with:
+          toolchain: stable
+          targets: wasm32v1-none
+          targets: wasm32-unknown-unknown,wasm32v1-none
+
+      - name: Build authoritative quickex release WASM
+        run: cargo build -p quickex --target wasm32v1-none --release
+
+      - name: Verify only authoritative quickex WASM is produced
+        run: |
+          ls -la target/wasm32v1-none/release/*.wasm
+          test -f target/wasm32v1-none/release/quickex.wasm
+          if [ -f target/wasm32v1-none/release/escrow.wasm ]; then
+            echo "::error::Deprecated standalone escrow.wasm must not be built for release"
+            exit 1
+          fi
+      - name: Run tests
+        run: cargo test
+
+      - name: Check WASM size
+        run: ./scripts/check-wasm-size.sh

@@ -4,6 +4,7 @@ import {
   Injectable,
   Logger,
   NotFoundException,
+  OnModuleDestroy,
 } from "@nestjs/common";
 import * as crypto from "crypto";
 
@@ -13,6 +14,11 @@ import type { CreateQuoteDto, QuoteResponseDto, QuotePathDto } from "./dto/quote
 const DEFAULT_SLIPPAGE_BPS = 50; // 0.5%
 const DEFAULT_TTL_SECONDS = 30;
 const CACHE_TTL_MS = 10_000; // 10 seconds
+const PREFLIGHT_TIMEOUT_MS = 1_500;
+const BASE_RESERVE_STROOPS = 5_000_000n; // 0.5 XLM per base reserve
+const STROOPS_PER_UNIT = 10_000_000n;
+const QUOTE_KEY_PREFIX = "quickex:quote:";
+const PATH_CACHE_KEY_PREFIX = "quickex:path-cache:";
 
 interface StoredQuote {
   response: QuoteResponseDto;
@@ -27,15 +33,68 @@ interface CacheEntry {
   fetchedAt: number;
 }
 
-@Injectable()
-export class QuoteService {
-  private readonly logger = new Logger(QuoteService.name);
-  /** In-memory store — sufficient for debugging/dispute resolution per spec. */
-  private readonly store = new Map<string, StoredQuote>();
-  /** Cache for Horizon/Soroban path preview results. */
-  private readonly cache = new Map<string, CacheEntry>();
+interface HorizonBalance {
+  asset_type: string;
+  asset_code?: string;
+  asset_issuer?: string;
+  balance: string;
+  limit?: string;
+  is_authorized?: boolean;
+  selling_liabilities?: string;
+}
 
-  constructor(private readonly pathPreview: PathPreviewService) {}
+interface HorizonAccount {
+  subentry_count?: number;
+  balances?: HorizonBalance[];
+}
+
+/**
+ * Minimal Redis client surface used by QuoteService. Compatible with ioredis
+ * and node-redis v4 clients. When no client is provided (or Redis is disabled)
+ * the service falls back to in-memory Maps for local/test environments.
+ */
+export interface QuoteRedisClient {
+  get(key: string): Promise<string | null>;
+  setex(key: string, ttlSeconds: number, value: string): Promise<unknown>;
+  del?(key: string): Promise<unknown>;
+}
+
+@Injectable()
+export class QuoteService implements OnModuleDestroy {
+  private readonly logger = new Logger(QuoteService.name);
+  /** In-memory fallback store — used only when Redis is disabled in local/test. */
+  private readonly store = new Map<string, StoredQuote>();
+  /** In-memory fallback cache for Horizon/Soroban path preview results. */
+  private readonly cache = new Map<string, CacheEntry>();
+  private readonly redis: QuoteRedisClient | null;
+  private readonly useRedis: boolean;
+
+  constructor(
+    private readonly pathPreview: PathPreviewService,
+    redisClient?: QuoteRedisClient,
+  ) {
+    const redisDisabled = process.env.QUOTE_REDIS_DISABLED === "true";
+    const isProduction = process.env.NODE_ENV === "production";
+    this.redis = redisClient ?? null;
+    this.useRedis = !redisDisabled && this.redis !== null;
+
+    if (!this.useRedis) {
+      if (isProduction) {
+        this.logger.warn(
+          "QuoteService is running in production without Redis; quotes and path cache are process-local and will not be shared across replicas.",
+        );
+      } else {
+        this.logger.warn(
+          "QuoteService Redis disabled; using in-memory fallback (local/test only).",
+        );
+      }
+    }
+  }
+
+  async onModuleDestroy(): Promise<void> {
+    this.store.clear();
+    this.cache.clear();
+  }
 
   private getCacheKey(dto: CreateQuoteDto): string {
     const dest = dto.destinationAsset.issuer
@@ -48,13 +107,78 @@ export class QuoteService {
     return `${dest}|${dto.destinationAmount}|${sources}|${slippage}`;
   }
 
+  private async getPathCache(cacheKey: string): Promise<CacheEntry | null> {
+    if (this.useRedis && this.redis) {
+      try {
+        const raw = await this.redis.get(`${PATH_CACHE_KEY_PREFIX}${cacheKey}`);
+        if (!raw) return null;
+        return JSON.parse(raw) as CacheEntry;
+      } catch (err) {
+        this.logger.warn(`Redis path-cache get failed: ${(err as Error).message}`);
+        return null;
+      }
+    }
+    return this.cache.get(cacheKey) ?? null;
+  }
+
+  private async setPathCache(cacheKey: string, entry: CacheEntry): Promise<void> {
+    if (this.useRedis && this.redis) {
+      try {
+        const ttlSeconds = Math.max(1, Math.ceil(CACHE_TTL_MS / 1000));
+        await this.redis.setex(
+          `${PATH_CACHE_KEY_PREFIX}${cacheKey}`,
+          ttlSeconds,
+          JSON.stringify(entry),
+        );
+        return;
+      } catch (err) {
+        this.logger.warn(`Redis path-cache set failed: ${(err as Error).message}`);
+      }
+    }
+    this.cache.set(cacheKey, entry);
+  }
+
+  private async setStoredQuote(quoteId: string, quote: StoredQuote): Promise<void> {
+    if (this.useRedis && this.redis) {
+      try {
+        const ttlSeconds = Math.max(
+          1,
+          Math.ceil((quote.expiresAt.getTime() - Date.now()) / 1000),
+        );
+        await this.redis.setex(
+          `${QUOTE_KEY_PREFIX}${quoteId}`,
+          ttlSeconds,
+          JSON.stringify(quote),
+        );
+        return;
+      } catch (err) {
+        this.logger.warn(`Redis quote set failed: ${(err as Error).message}`);
+      }
+    }
+    this.store.set(quoteId, quote);
+  }
+
+  private async getStoredQuote(quoteId: string): Promise<StoredQuote | null> {
+    if (this.useRedis && this.redis) {
+      try {
+        const raw = await this.redis.get(`${QUOTE_KEY_PREFIX}${quoteId}`);
+        if (!raw) return null;
+        return JSON.parse(raw) as StoredQuote;
+      } catch (err) {
+        this.logger.warn(`Redis quote get failed: ${(err as Error).message}`);
+        return null;
+      }
+    }
+    return this.store.get(quoteId) ?? null;
+  }
+
   async createQuote(dto: CreateQuoteDto): Promise<QuoteResponseDto> {
     const slippageBps = dto.maxSlippageBps ?? DEFAULT_SLIPPAGE_BPS;
     const ttl = dto.ttlSeconds ?? DEFAULT_TTL_SECONDS;
 
     const cacheKey = this.getCacheKey(dto);
     const now = Date.now();
-    const cached = this.cache.get(cacheKey);
+    const cached = await this.getPathCache(cacheKey);
 
     let useCache = false;
     let quotePaths: QuotePathDto[] = [];
@@ -123,7 +247,7 @@ export class QuoteService {
       fetchedAt = now;
       cacheSource = "miss";
 
-      this.cache.set(cacheKey, {
+      await this.setPathCache(cacheKey, {
         paths: quotePaths,
         horizonUrl,
         fetchedAt,
@@ -137,8 +261,26 @@ export class QuoteService {
     let preflight: QuoteResponseDto["preflight"];
     if (dto.preflight) {
       // Preflight is a best-effort feasibility signal — never blocks quote creation
-      preflight = { feasible: true };
-      this.logger.debug(`Preflight requested for quote ${quoteId} (stub: feasible)`);
+      preflight = await this.runPreflight(dto, quotePaths, horizonUrlStr);
+      this.logger.debug(
+        `Preflight for quote ${quoteId}: feasible=${String(preflight.feasible)} reason=${preflight.reason ?? "none"}`,
+      // Check if at least one candidate path is feasible (has sufficient liquidity and non-zero amount)
+      if (!quotePaths || quotePaths.length === 0) {
+        preflight = { feasible: false, error: "NO_PATH_FOUND" };
+      } else {
+        const primaryPath = quotePaths[0];
+        const srcNum = parseFloat(primaryPath.sourceAmount);
+        const destNum = parseFloat(primaryPath.destinationAmount);
+
+        if (!isFinite(srcNum) || srcNum <= 0 || !isFinite(destNum) || destNum <= 0) {
+          preflight = { feasible: false, error: "INSUFFICIENT_LIQUIDITY" };
+        } else {
+          preflight = { feasible: true };
+        }
+      }
+      this.logger.debug(
+        `Preflight requested for quote ${quoteId} (feasible: ${preflight.feasible}${preflight.error ? `, reason: ${preflight.error}` : ""})`,
+      );
     }
 
     const age = Math.max(0, Math.floor((now - fetchedAt) / 1000));
@@ -154,38 +296,73 @@ export class QuoteService {
       cacheSource,
     };
 
-    this.store.set(quoteId, { response, expiresAt, fetchedAt, cacheSource });
+    await this.setStoredQuote(quoteId, { response, expiresAt, fetchedAt, cacheSource });
     this.logger.log(`Quote created: ${quoteId} expires ${expiresAt.toISOString()}`);
 
-    // Evict expired entries lazily to avoid unbounded growth
-    this.evictExpired();
+    // Evict expired entries lazily to avoid unbounded growth (in-memory fallback only)
+    if (!this.useRedis) {
+      this.evictExpired();
+    }
 
     return response;
   }
 
-  getQuote(quoteId: string): QuoteResponseDto {
-    const entry = this.store.get(quoteId);
-    if (!entry) {
-      throw new NotFoundException({ code: "QUOTE_NOT_FOUND", message: "Quote not found." });
+  private async runPreflight(
+    dto: CreateQuoteDto,
+    paths: QuotePathDto[],
+    horizonUrl: string,
+  ): Promise<NonNullable<QuoteResponseDto["preflight"]>> {
+    if (paths.length === 0) {
+      return this.recordPreflight(false, "NO_LIQUID_PATH");
     }
-    if (entry.expiresAt <= new Date()) {
-      this.store.delete(quoteId);
-      throw new GoneException({ code: "QUOTE_EXPIRED", message: "Quote has expired." });
-    }
-    const age = Math.max(0, Math.floor((Date.now() - entry.fetchedAt) / 1000));
-    return {
-      ...entry.response,
-      age,
-    };
-  }
 
-  private evictExpired(): void {
-    const now = Date.now();
-    for (const [id, entry] of this.store) {
-      if (entry.expiresAt.getTime() <= now) this.store.delete(id);
+    const sourceAccount = dto.sourceAccount;
+    const destinationAccount = dto.destinationAccount;
+
+    if (!sourceAccount || !destinationAccount) {
+      // Without account context we cannot verify balances/trustlines; treat as unavailable.
+      return this.recordPreflight(null, "PREFLIGHT_UNAVAILABLE");
     }
-    for (const [key, entry] of this.cache) {
-      if (entry.fetchedAt + CACHE_TTL_MS <= now) this.cache.delete(key);
+
+    const baseUrl = (horizonUrl || process.env.HORIZON_URL || "https://horizon.stellar.org").replace(/\/$/, "");
+
+    let source: HorizonAccount | null;
+    let destination: HorizonAccount | null;
+    try {
+      [source, destination] = await Promise.all([
+        this.fetchAccount(baseUrl, sourceAccount),
+        this.fetchAccount(baseUrl, destinationAccount),
+      ]);
+    } catch (err) {
+      this.logger.warn(`Preflight Horizon lookup failed: ${(err as Error).message}`);
+      return this.recordPreflight(null, "PREFLIGHT_UNAVAILABLE");
     }
-  }
-}
+
+    if (source === null) {
+      return this.recordPreflight(false, "ACCOUNT_NOT_FOUND");
+    }
+    if (destination === null) {
+      return this.recordPreflight(false, "ACCOUNT_NOT_FOUND");
+    }
+
+    // Destination trustline / limit checks for non-native destination assets.
+    const destAsset = dto.destinationAsset;
+    if (destAsset.code !== "XLM" || destAsset.issuer) {
+      const trustline = (destination.balances ?? []).find(
+        (b) =>
+          b.asset_type !== "native" &&
+          b.asset_code === destAsset.code &&
+          b.asset_issuer === destAsset.issuer,
+      );
+      if (!trustline) {
+        return this.recordPreflight(false, "MISSING_DESTINATION_TRUSTLINE");
+      }
+      if (trustline.is_authorized === false) {
+        return this.recordPreflight(false, "MISSING_DESTINATION_TRUSTLINE");
+      }
+      if (trustline.limit !== undefined) {
+        const limit = this.toStroops(trustline.limit);
+        const current = this.toStroops(trustline.balance);
+        const incoming = this.toStr
+
+/* … truncated 4091 chars — edit only what you need near the top … */

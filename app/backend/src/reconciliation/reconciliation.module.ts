@@ -8,13 +8,14 @@ import { JobQueueModule } from "../job-queue/job-queue.module";
 import { FeatureFlagsModule } from "../feature-flags/feature-flags.module";
 import { AuditModule } from "../audit/audit.module";
 import { PreviewScopeModule } from "../preview-scope/preview-scope.module";
-import { AuthModule } from "../auth/auth.module";
-import { IndexerLagModule } from "../indexer-lag/indexer-lag.module";
+import { SentryModule } from "../sentry";
+import { ApiKeysModule } from "../api-keys/api-keys.module";
 import { ReconciliationService } from "./reconciliation.service";
 import { ReconciliationWorkerService } from "./reconciliation-worker.service";
 import { BackfillService } from "./backfill.service";
 import { AutoMatchService } from "./auto-match.service";
 import { UnmatchedQueueRepository } from "./unmatched-queue.repository";
+import { ReconciliationRunRepository } from "./reconciliation-run.repository";
 import { ReconciliationController } from "./reconciliation.controller";
 
 @Module({
@@ -22,13 +23,13 @@ import { ReconciliationController } from "./reconciliation.controller";
     AppConfigModule,
     SupabaseModule,
     MetricsModule,
+    SentryModule,
     IngestionModule,
     forwardRef(() => JobQueueModule),
     FeatureFlagsModule,
     AuditModule,
     PreviewScopeModule,
-    AuthModule,
-    IndexerLagModule,
+    ApiKeysModule,
   ],
   providers: [
     ReconciliationService,
@@ -36,6 +37,7 @@ import { ReconciliationController } from "./reconciliation.controller";
     BackfillService,
     AutoMatchService,
     UnmatchedQueueRepository,
+    ReconciliationRunRepository,
   ],
   controllers: [ReconciliationController],
   exports: [
@@ -44,6 +46,7 @@ import { ReconciliationController } from "./reconciliation.controller";
     BackfillService,
     AutoMatchService,
     UnmatchedQueueRepository,
+    ReconciliationRunRepository,
   ],
 })
 export class ReconciliationModule {}

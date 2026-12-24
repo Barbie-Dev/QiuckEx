@@ -1,37 +1,28 @@
-import { Controller, Get, Query, Res, Delete } from '@nestjs/common';
-import { ApiOperation, ApiTags } from '@nestjs/swagger';
+import { Controller, Get, Query, Res, Delete, UseGuards } from '@nestjs/common';
 import { AuditService } from './audit.service';
 import { QueryAuditLogsDto } from './audit.model';
 import { Response } from 'express';
+import { RateLimitTier } from '../auth/decorators/rate-limit-group.decorator';
+import { ApiKeyGuard } from '../auth/guards/api-key.guard';
+import { RequireScopes } from '../auth/decorators/require-scopes.decorator';
 
 @ApiTags('audit')
 @Controller('admin/audit')
 export class AuditController {
   constructor(private readonly auditService: AuditService) {}
 
-  /**
-   * Query audit logs with optional filters and pagination.
-   *
-   * Feature-flag changes include a `metadata.flagAuditEntry` field with the
-   * shape: `{ flagKey, previousValue, newValue, actor, ip, userAgent }`.
-   */
   @Get()
-  @ApiOperation({
-    summary: 'Query admin audit logs',
-    description:
-      'Returns a paginated list of audit log entries. ' +
-      'Filter by `action=feature_flag.updated` to see feature-flag changes. ' +
-      'Each feature-flag entry includes `metadata.flagAuditEntry` with full ' +
-      'actor attribution (API key id or X-Admin-Actor header), client ip, and userAgent.',
-  })
+  @UseGuards(ApiKeyGuard)
+  @RequireScopes('admin')
+  @RateLimitTier("public-read")
   queryLogs(@Query() query: QueryAuditLogsDto) {
-    // In a real app, this route would be protected by an AdminGuard
     return this.auditService.query(query);
   }
 
-  // Export capability (CSV)
   @Get('export')
-  @ApiOperation({ summary: 'Export audit logs as CSV' })
+  @UseGuards(ApiKeyGuard)
+  @RequireScopes('admin')
+  @RateLimitTier("export")
   async exportCsv(@Res() res: Response) {
     const csv = await this.auditService.exportCsv();
     res.header('Content-Type', 'text/csv');
@@ -39,11 +30,11 @@ export class AuditController {
     return res.send(csv);
   }
 
-  // Manual trigger for retention strategy (could also be a cron job)
   @Delete('retention')
-  @ApiOperation({ summary: 'Apply audit log retention policy (default: 90 days)' })
+  @UseGuards(ApiKeyGuard)
+  @RequireScopes('admin')
+  @RateLimitTier("mutation")
   applyRetentionStrategy() {
-    // Defaulting to 90 days retention policy
     return this.auditService.applyRetention(90);
   }
 }

@@ -19,8 +19,7 @@ import {
   ExportGenerationHandler,
   ReconciliationHandler,
   StellarReconnectHandler,
-  TemplateExecutionHandler,
-  DerivedRecordRepairHandler,
+  Sep24StatusPollHandler,
 } from './handlers';
 
 /**
@@ -44,10 +43,7 @@ export class JobQueueInitializer implements OnModuleInit {
     private readonly exportGenerationHandler: ExportGenerationHandler,
     private readonly reconciliationHandler: ReconciliationHandler,
     private readonly stellarReconnectHandler: StellarReconnectHandler,
-    private readonly templateExecutionHandler: TemplateExecutionHandler,
-    private readonly derivedRecordRepairHandler: DerivedRecordRepairHandler,
-    private readonly jobRetentionService: JobRetentionService,
-    private readonly schedulerRegistry: SchedulerRegistry,
+    private readonly sep24StatusPollHandler: Sep24StatusPollHandler,
   ) {}
 
   /**
@@ -131,29 +127,17 @@ export class JobQueueInitializer implements OnModuleInit {
       },
     );
 
-    // Register template_execution handler
-    // Template execution with variable substitution and recurring link generation
+    // Register sep24_status_poll handler
+    // Runs every cron tick (1 minute); no retry since the next tick re-polls.
     this.registry.registerHandler(
-      JobType.TEMPLATE_EXECUTION,
-      this.templateExecutionHandler,
+      JobType.SEP24_STATUS_POLL,
+      this.sep24StatusPollHandler,
       {
-        maxAttempts: 3,
-        backoffStrategy: 'exponential',
-        initialDelayMs: 5000,         // 5 seconds
-        maxDelayMs: 300000,           // 5 minutes
-        visibilityTimeoutMs: 600000,  // 10 minutes (template processing can take time)
-      },
-    );
-
-    this.registry.registerHandler(
-      JobType.DERIVED_RECORD_REPAIR,
-      this.derivedRecordRepairHandler,
-      {
-        maxAttempts: 3,
-        backoffStrategy: 'exponential',
-        initialDelayMs: 5000,
-        maxDelayMs: 300000,
-        visibilityTimeoutMs: 900000,
+        maxAttempts: 1,
+        backoffStrategy: 'fixed',
+        initialDelayMs: 0,
+        maxDelayMs: 0,
+        visibilityTimeoutMs: 120000, // 2 minutes — enough for a full batch
       },
     );
 
