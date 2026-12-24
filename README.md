@@ -14,6 +14,12 @@ Translated labels can be significantly longer than their English source strings.
 
 ### Test coverage
 
+Focused automated tests cover the boundary cases above: expanded translated labels, plural forms, and locale-specific amount/date widths, asserting that critical actions remain visible and layouts do not depend on fixed-width English copy.
+
+## Handsoff notes
+
+<!-- handsoff-issue-739 -->
+- #739: [Backend] Implement per-endpoint webhook ordering stream unlock on quarantine (INV-14, INV-16, INV-17)
 ### Privacy & Security
 - **X-Ray Privacy Toggle**: Uses ZK proofs to hide amounts/senders (testnet ready; mainnet live since January 22, 2026).
 - **Scam Alerts**: Flags suspicious links (e.g., no memo or unusual patterns).
