@@ -15,6 +15,10 @@
 //! | [`ContractVersion`](DataKey::ContractVersion) | `u32` | Stored schema/version marker for upgrade migrations. |
 //! | [`Admin`](DataKey::Admin) | `Address`     | Contract admin address. Set during initialisation, transferable by admin. |
 //! | [`Paused`](DataKey::Paused) | `bool`       | Global pause flag. When true, critical operations may be blocked. |
+//! | [`PrivacyLevel`](DataKey::PrivacyLevel) | `u32`  | Numeric privacy level per account (0 = off). Used by `enable_privacy`. |
+//! | [`PrivacyHistory`](DataKey::PrivacyHistory) | `Vec<u32>` | Per-account history of privacy level changes (chronological). |
+//! | [`StealthNullifier`](DataKey::StealthNullifier) | `bool` | Persistent nullifier registry marker keyed by `SHA256(domain_prefix || contract_id || escrow_id || ephemeral_pubkey)`. Prevents stealth withdrawal replay. |
+//! | [`AssetCompatibility`](DataKey::AssetCompatibility) | `AssetCompatibility` | Per-token SAC compatibility record (allowlist status, decimals, deposit bounds, fee-exempt flag). |
 //! | [`PrivacyEnabled`](DataKey::PrivacyEnabled) | `bool` | **Canonical** privacy state per account (Issue #862 / SC-W8-01). Single source of truth for `set_privacy`/`get_privacy`/`enable_privacy`/`privacy_status`. |
 //! | [`PrivacyLevel`](DataKey::PrivacyLevel) | `u32`  | **Deprecated.** Legacy numeric privacy level (0 = off, nonzero = on). Read as a migration fallback only; cleared the first time the account's state is written through any privacy entrypoint. |
 //! | [`PrivacyHistory`](DataKey::PrivacyHistory) | `Vec<u32>` | Bounded audit log of the latest 64 `{0, 1}` values requested through `enable_privacy`, newest first. Not authoritative. |
@@ -394,6 +398,49 @@ pub enum DataKey {
     DisputeVote(Bytes, Address),
     /// Tracks whether a hook contract is on the allowlist.
     HookAllowlist(Address),
+    /// Escrow extension record tracking TTL renewals. Keyed by commitment.
+    EscrowExtension(Bytes),
+    /// Dispute evidence record. Keyed by (commitment, evidence_hash).
+    DisputeEvidence(Bytes, BytesN<32>),
+    /// Multi-signature admin signer set (singleton).
+    AdminSigners,
+    /// Number of required admin signatures (singleton).
+    AdminThreshold,
+    /// Current multi-signature approval round (singleton).
+    AdminApprovalRound,
+    /// Number of approvals in the current round (singleton).
+    AdminApprovalCount,
+    /// Whether the current approval round has reached quorum (singleton).
+    AdminApprovalReady,
+    /// Round in which an address last approved an admin action.
+    AdminSignerApprovalRound(Address),
+    /// Stored contract storage schema version (singleton).
+    SchemaVersion,
+    /// Persistent nullifier registry marker keyed by the 32-byte nullifier
+    /// (`SHA256(domain_prefix || contract_id || escrow_id || ephemeral_pubkey)`).
+    /// Presence means the stealth withdrawal authorization has been consumed.
+    StealthNullifier(BytesN<32>),
+    /// Per-token SAC compatibility metadata keyed by token address.
+    AssetCompatibility(Address),
+}
+
+/// Per-token SAC compatibility metadata.
+///
+/// Managed via governance and enforced on escrow deposit paths to preserve
+/// `INV-01` (Conservation of Value) and `INV-03` (No Overpayment).
+#[contracttype]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AssetCompatibility {
+    /// Whether deposits of this asset are currently allowed.
+    pub allowed: bool,
+    /// Expected decimal precision of the asset (e.g. 7 for native XLM SAC).
+    pub decimals: u32,
+    /// Minimum deposit amount accepted for this asset.
+    pub min_deposit: i128,
+    /// Maximum deposit amount accepted for this asset.
+    pub max_deposit: i128,
+    /// Whether the asset is exempt from platform fees.
+    pub fee_exempt: bool,
     /// Configurable TTL policy for escrow entries (singleton).
     /// See [`crate::ttl_policy::TtlConfig`] for the stored type.
     TtlConfig,
@@ -1727,4 +1774,52 @@ pub fn count_dispute_votes(
         }
     }
     count
+}
+
+// -----------------------------------------------------------------------------
+// Stealth nullifier registry helpers (Issue #698)
+// -----------------------------------------------------------------------------
+
+/// Build the storage key for a stealth nullifier marker.
+pub fn nullifier_key(nullifier: &BytesN<32>) -> DataKey {
+    DataKey::StealthNullifier(nullifier.clone())
+}
+
+/// Returns `true` if the given nullifier has already been consumed.
+pub fn is_nullifier_consumed(env: &Env, nullifier: &BytesN<32>) -> bool {
+    let key = nullifier_key(nullifier);
+    let consumed = env.storage().persistent().has(&key);
+    if consumed {
+        set_or_extend_ttl(env, &key, RecordType::StealthEscrow);
+    }
+    consumed
+}
+
+/// Mark a nullifier as consumed, preventing replay of the corresponding
+/// stealth withdrawal authorization.
+pub fn consume_nullifier(env: &Env, nullifier: &BytesN<32>) {
+    let key = nullifier_key(nullifier);
+    env.storage().persistent().set(&key, &true);
+    set_or_extend_ttl(env, &key, RecordType::StealthEscrow);
+}
+
+// -----------------------------------------------------------------------------
+// Asset compatibility metadata helpers (Issue #699)
+// -----------------------------------------------------------------------------
+
+/// Fetch the SAC compatibility record for `token`, if one has been configured.
+pub fn get_asset_compatibility(env: &Env, token: &Address) -> Option<AssetCompatibility> {
+    let key = DataKey::AssetCompatibility(token.clone());
+    let record: Option<AssetCompatibility> = env.storage().persistent().get(&key);
+    if record.is_some() {
+        set_or_extend_ttl(env, &key, RecordType::Escrow);
+    }
+    record
+}
+
+/// Persist the SAC compatibility record for `token`.
+pub fn put_asset_compatibility(env: &Env, token: &Address, record: &AssetCompatibility) {
+    let key = DataKey::AssetCompatibility(token.clone());
+    env.storage().persistent().set(&key, record);
+    set_or_extend_ttl(env, &key, RecordType::Escrow);
 }
