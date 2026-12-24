@@ -39,6 +39,8 @@ pub enum EntryPoint {
     SetPrivacy = 13,
     CleanupEscrow = 14,
     ExtendEscrowTtl = 15,
+    ExtendEscrowExpiry = 16,
+    BumpInstanceTtl = 17,
     WithdrawFees = 16,
     /// `QuickexContract::batch_create` — batched counterpart of `Deposit`.
     BatchCreate = 17,
@@ -74,7 +76,8 @@ impl EntryPoint {
             | EntryPoint::ResolveDisputeMultiSig
             | EntryPoint::CleanupEscrow
             | EntryPoint::ExtendEscrowTtl
-            | EntryPoint::ExtendEscrowExpiry => None,
+            | EntryPoint::ExtendEscrowExpiry
+            | EntryPoint::BumpInstanceTtl => None,
         }
     }
 
@@ -91,6 +94,8 @@ impl EntryPoint {
                 | EntryPoint::StealthWithdraw
                 | EntryPoint::CleanupEscrow
                 | EntryPoint::ExtendEscrowTtl
+                | EntryPoint::ExtendEscrowExpiry
+                | EntryPoint::BumpInstanceTtl
                 | EntryPoint::BatchRelease
                 | EntryPoint::BatchRefund
         )

@@ -248,110 +248,39 @@ pub fn execute(env: &Env, proposal_id: u64) -> Result<(), QuickexError> {
     if proposal.canceled {
         return Err(QuickexError::ProposalCanceled);
     }
-    let mut active_approvals = 0;
-    let approvals = proposal.approvals.clone();
-    for approved_signer in approvals {
-        if config.signers.contains(&approved_signer) {
-            active_approvals += 1;
-        }
-    }
-    if active_approvals < config.threshold {
-        return Err(QuickexError::InsufficientApprovals);
-    }
     if env.ledger().timestamp() < proposal.execute_after {
         return Err(QuickexError::TimelockNotElapsed);
     }
-    validate_action(env, &proposal.action)?;
+    proposal.approvals = current_signers(&proposal.approvals, &config, env);
+    if proposal.approvals.len() < config.threshold {
+        return Err(QuickexError::InsufficientApprovals);
+    }
 
-    let authority = storage::get_admin(env).ok_or(QuickexError::Unauthorized)?;
-    storage::set_governance_execution(env, true);
-    apply_action(env, &authority, &config, &proposal.action)?;
-    storage::set_governance_execution(env, false);
-
-    proposal.executed = true;
-    storage::set_governance_proposal(env, proposal_id, &proposal);
-    events::publish_governance_proposal_executed(env, proposal_id);
-    Ok(())
-}
-
-fn apply_action(
-    env: &Env,
-    authority: &Address,
-    current_config: &GovernanceConfig,
-    action: &GovernanceAction,
-) -> Result<(), QuickexError> {
-    match action {
-        GovernanceAction::SetAdmin(new_admin) => {
-            crate::admin::set_admin(env, authority.clone(), new_admin.clone())
-        }
-        GovernanceAction::GrantRole(target, role) => {
-            crate::admin::grant_role(env, authority.clone(), target.clone(), *role)
-        }
-        GovernanceAction::RevokeRole(target, role) => {
-            crate::admin::revoke_role(env, authority.clone(), target.clone(), *role)
-        }
-        GovernanceAction::SetPaused(paused, reason) => {
-            crate::admin::set_paused(env, authority.clone(), *paused, *reason)
-        }
-        GovernanceAction::SetPauseFlags(enable, disable, reason, event_reason) => {
-            crate::admin::set_pause_flags(env, authority, *enable, *disable, *reason, *event_reason)
-        }
-        GovernanceAction::SetFeeConfig(config) => {
-            crate::admin::set_fee_config(env, authority, *config)
-        }
-        GovernanceAction::SetPerAssetFee(token, config) => {
-            crate::admin::set_per_asset_fee(env, authority, token.clone(), *config)
-        }
-        GovernanceAction::SetOracleFeeConfig(config) => {
-            crate::admin::set_oracle_fee_config(env, authority, config.clone())
-        }
-        GovernanceAction::RecordOraclePrice(price_micros) => {
-            crate::admin::require_admin(env, authority)?;
-            crate::oracle::record_price(env, *price_micros)
-        }
-        GovernanceAction::SetPlatformWallet(wallet) => {
-            crate::admin::set_platform_wallet(env, authority, wallet.clone())
-        }
-        GovernanceAction::RotateFeeCollector(collector) => {
-            crate::admin::rotate_fee_collector(env, authority, collector.clone()).map(|_| ())
-        }
-        GovernanceAction::SetHookAllowed(contract, allowed) => {
-            crate::admin::set_hook_allowed(env, authority, contract.clone(), *allowed)
-        }
-        GovernanceAction::RegisterHook(contract) => {
-            crate::admin::require_admin(env, authority)?;
-            crate::hook::register_hook(env, contract.clone())
-        }
-        GovernanceAction::UnregisterHook(contract) => {
-            crate::admin::require_admin(env, authority)?;
-            crate::hook::unregister_hook(env, contract.clone())
-        }
+    match &proposal.action {
         GovernanceAction::SetUpgradeWindow(start, end) => {
-            crate::admin::set_upgrade_window(env, authority, *start, *end)
+            storage::set_upgrade_window(env, *start, *end);
         }
         GovernanceAction::RotateSigners(signers, threshold) => {
             validate_signers(signers, *threshold)?;
-            let updated_config = GovernanceConfig {
+            let new_config = GovernanceConfig {
                 signers: signers.clone(),
                 threshold: *threshold,
-                timelock_secs: current_config.timelock_secs,
+                timelock_secs: config.timelock_secs,
             };
-            storage::set_governance_config(env, &updated_config);
-            events::publish_governance_config_changed(env, &updated_config);
-            Ok(())
+            storage::set_governance_config(env, &new_config);
+            events::publish_governance_config_changed(env, &new_config);
         }
-        GovernanceAction::SetTimelock(timelock_secs) => {
-            if *timelock_secs < MIN_TIMELOCK_SECS {
+        GovernanceAction::SetTimelock(seconds) => {
+            if *seconds < MIN_TIMELOCK_SECS {
                 return Err(QuickexError::InvalidGovernanceConfig);
             }
-            let updated_config = GovernanceConfig {
-                signers: current_config.signers.clone(),
-                threshold: current_config.threshold,
-                timelock_secs: *timelock_secs,
+            let new_config = GovernanceConfig {
+                signers: config.signers.clone(),
+                threshold: config.threshold,
+                timelock_secs: *seconds,
             };
-            storage::set_governance_config(env, &updated_config);
-            events::publish_governance_config_changed(env, &updated_config);
-            Ok(())
+            storage::set_governance_config(env, &new_config);
+            events::publish_governance_config_changed(env, &new_config);
         }
         GovernanceAction::SetDisputeTimeout(timeout_secs) => {
             validate_dispute_timeout(*timeout_secs)?;
@@ -365,35 +294,53 @@ fn apply_action(
             Ok(())
         }
         GovernanceAction::Upgrade(wasm_hash, version) => {
-            if !storage::is_upgrade_window_active(env) {
-                return Err(QuickexError::InvalidUpgradeWindow);
-            }
             if storage::is_upgrade_in_progress(env) {
                 return Err(QuickexError::UpgradeAlreadyInProgress);
             }
             let old_version = crate::admin::get_schema_version(env);
-            crate::admin::validate_schema_version(old_version, *version)?;
-            storage::set_pending_upgrade_version(env, *version);
+            if *version == 0
+                || *version < old_version
+                || *version > old_version.saturating_add(1)
+            {
+                return Err(QuickexError::InvalidContractVersion);
+            }
+            if !storage::is_upgrade_window_active(env) {
+                return Err(QuickexError::UpgradeWindowNotActive);
+            }
+            let old_wasm_hash = env.deployer().current_contract_wasm_hash();
             storage::set_upgrade_in_progress(env, true);
-            storage::set_wasm_hash(env, wasm_hash);
-            let (window_start, window_end) = storage::get_upgrade_window(env);
             events::publish_upgrade_started(
                 env,
-                authority,
+                &old_wasm_hash,
+                wasm_hash,
                 old_version,
                 *version,
-                window_start,
-                window_end,
             );
-            #[cfg(not(test))]
-            env.deployer()
-                .update_current_contract_wasm(wasm_hash.clone());
-            events::publish_contract_upgraded(env, wasm_hash.clone(), authority);
-            Ok(())
+            env.deployer().update_current_contract_wasm(wasm_hash.clone());
         }
+        _ => {}
     }
+
+    proposal.executed = true;
+    storage::set_governance_proposal(env, proposal_id, &proposal);
+    events::publish_governance_proposal_executed(env, proposal_id);
+    Ok(())
 }
 
+pub fn finalize_upgrade(env: &Env, new_schema_version: u32) -> Result<(), QuickexError> {
+    if !storage::is_upgrade_in_progress(env) {
+        return Err(QuickexError::UpgradeNotInProgress);
+    }
+    let old_version = crate::admin::get_schema_version(env);
+    if new_schema_version == 0 || new_schema_version < old_version {
+        return Err(QuickexError::InvalidContractVersion);
+    }
+    crate::admin::set_schema_version(env, new_schema_version);
+    storage::set_upgrade_in_progress(env, false);
+    let wasm_hash = env.deployer().current_contract_wasm_hash();
+    events::publish_upgrade_finalized(env, &wasm_hash, old_version, new_schema_version);
+    Ok(())
+}
 pub fn is_active_signer(env: &Env, signer: &Address) -> bool {
     storage::get_governance_config(env)
         .map(|config| config.signers.contains(signer))

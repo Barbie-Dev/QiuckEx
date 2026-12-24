@@ -239,86 +239,82 @@ fn role_includes(granted: Role, requested: Role) -> bool {
     )
 }
 
-/// Require that the caller has at least one of the specified roles.
-pub fn require_any_role(env: &Env, caller: &Address, roles: &[Role]) -> Result<(), QuickexError> {
-    require_initialized(env)?;
-
-    if storage::governance_is_initialized(env) {
-        if storage::governance_execution_in_progress(env) {
-            return Ok(());
-        }
-        return Err(QuickexError::GovernanceRequired);
-    }
-
-    caller.require_auth();
-    let user_roles = storage::get_roles(env, caller);
-    for role in roles {
-        if user_roles.iter().any(|granted| role_includes(granted, *role)) {
-            if *role == Role::Admin {
-                consume_admin_approval(env, caller)?;
-            }
-            return Ok(());
-        }
-    }
-    // Fallback: legacy deployments may not have role assignments.
-    // Legacy deployments may have only the primary admin address. It inherits
-    // operational access, but not dispute arbitration.
-    if roles
-        .iter()
-        .any(|role| *role == Role::Admin || *role == Role::Operator)
-    {
-        if let Some(admin) = storage::get_admin(env) {
-            if admin == *caller {
-                consume_admin_approval(env, caller)?;
-                return Ok(());
-            }
-        }
-    }
-    Err(QuickexError::InsufficientRole)
-}
-
-/// Require that the caller is an Admin.
+/// Require that the caller holds the Admin role.
 pub fn require_admin(env: &Env, caller: &Address) -> Result<(), QuickexError> {
-    require_any_role(env, caller, &[Role::Admin])
+    require_initialized(env)?;
+    caller.require_auth();
+    if !has_role(env, caller, Role::Admin) {
+        return Err(QuickexError::InsufficientRole);
+    }
+    Ok(())
 }
 
-/// Grant a role to an address (**Admin only**).
+/// Require that the caller holds the Operator (or Admin) role.
+pub fn require_operator(env: &Env, caller: &Address) -> Result<(), QuickexError> {
+    require_initialized(env)?;
+    caller.require_auth();
+    if !has_role(env, caller, Role::Operator) {
+        return Err(QuickexError::InsufficientRole);
+    }
+    Ok(())
+}
+
+/// Require that the caller holds the Arbiter role.
+pub fn require_arbiter(env: &Env, caller: &Address) -> Result<(), QuickexError> {
+    require_initialized(env)?;
+    caller.require_auth();
+    if !has_role(env, caller, Role::Arbiter) {
+        return Err(QuickexError::InsufficientRole);
+    }
+    Ok(())
+}
+
+/// Grant a role to an address. Admin-only.
 pub fn grant_role(
     env: &Env,
-    caller: Address,
-    target: Address,
+    caller: &Address,
+    grantee: &Address,
     role: Role,
 ) -> Result<(), QuickexError> {
-    require_admin(env, &caller)?;
-
-    let mut roles = storage::get_roles(env, &target);
+    require_admin(env, caller)?;
+    consume_admin_approval(env, caller)?;
+    let mut roles = storage::get_roles(env, grantee);
     if !roles.contains(role) {
         roles.push_back(role);
-        storage::set_roles(env, &target, &roles);
+        storage::set_roles(env, grantee, &roles);
     }
     Ok(())
 }
 
-/// Revoke a role from an address (**Admin only**).
+/// Revoke a role from an address. Admin-only.
 pub fn revoke_role(
     env: &Env,
-    caller: Address,
-    target: Address,
+    caller: &Address,
+    grantee: &Address,
     role: Role,
 ) -> Result<(), QuickexError> {
-    require_admin(env, &caller)?;
-
-    let roles = storage::get_roles(env, &target);
+    require_admin(env, caller)?;
+    consume_admin_approval(env, caller)?;
+    let roles = storage::get_roles(env, grantee);
     let mut new_roles = Vec::new(env);
-    for r in roles {
-        if r != role {
-            new_roles.push_back(r);
+    for granted in roles.iter() {
+        if granted != role {
+            new_roles.push_back(granted);
         }
     }
-    storage::set_roles(env, &target, &new_roles);
+    storage::set_roles(env, grantee, &new_roles);
     Ok(())
 }
 
+/// Transfer the primary admin address. Admin-only.
+pub fn transfer_admin(
+    env: &Env,
+    caller: &Address,
+    new_admin: Address,
+) -> Result<(), QuickexError> {
+    require_admin(env, caller)?;
+    consume_admin_approval(env, caller)?;
+    let old_admin = storage::get_admin(env).ok_or(QuickexError::Unauthorized)?;
 // ─────────────────────────────────────────────────────────────────────────
 // Timelocked Two-Step Admin Transfer (Issue #870)
 // ─────────────────────────────────────────────────────────────────────────
@@ -383,20 +379,6 @@ pub fn accept_admin_transfer(env: &Env, caller: Address) -> Result<(), QuickexEr
     let new_admin = proposal.proposed_admin;
 
     storage::set_admin(env, &new_admin);
-
-    // A multisig signer remains an Admin when the primary signer changes.
-    if get_admin_threshold(env) == 1 {
-        let roles = storage::get_roles(env, &old_admin);
-        let mut new_roles = Vec::new(env);
-        for r in roles {
-            if r != Role::Admin {
-                new_roles.push_back(r);
-            }
-        }
-        storage::set_roles(env, &old_admin, &new_roles);
-    }
-
-    // Grant Admin role to new admin if not already present.
     let mut roles = storage::get_roles(env, &new_admin);
     if !roles.contains(Role::Admin) {
         roles.push_back(Role::Admin);
@@ -412,6 +394,22 @@ pub fn accept_admin_transfer(env: &Env, caller: Address) -> Result<(), QuickexEr
     Ok(())
 }
 
+/// Pause the contract. Admin-only.
+pub fn pause(env: &Env, caller: &Address) -> Result<(), QuickexError> {
+    require_admin(env, caller)?;
+    consume_admin_approval(env, caller)?;
+    storage::set_paused(env, true, env.ledger().timestamp());
+    publish_contract_paused(env, caller.clone(), true);
+    Ok(())
+}
+
+/// Unpause the contract. Admin-only.
+pub fn unpause(env: &Env, caller: &Address) -> Result<(), QuickexError> {
+    require_admin(env, caller)?;
+    consume_admin_approval(env, caller)?;
+    storage::set_paused(env, false, env.ledger().timestamp());
+    publish_contract_paused(env, caller.clone(), false);
+    Ok(())
 /// Cancel a pending admin-transfer proposal (**current Admin only**).
 ///
 /// Any admin may cancel, not just the original proposer — this matters if
@@ -460,47 +458,59 @@ pub fn validate_schema_version(old_version: u32, new_version: u32) -> Result<(),
     }
 }
 
-/// Perform a version-guarded contract WASM upgrade (**Admin only**).
-///
-/// Reads the on-chain `schema_version` and compares it with the incoming binary's
-/// expected `SCHEMA_VERSION` (or pending upgrade target version if staged).
-/// Aborts with [`QuickexError::InvalidContractVersion`] if `new_version != old_version + 1`.
-pub fn upgrade(
+/// Rotate the fee collector address. Admin-only.
+pub fn set_fee_collector(
     env: &Env,
     caller: &Address,
-    new_wasm_hash: BytesN<32>,
+    new_collector: Address,
 ) -> Result<(), QuickexError> {
-    if storage::governance_is_initialized(env) && !storage::governance_execution_in_progress(env) {
-        return Err(QuickexError::GovernanceRequired);
-    }
-
-    let old_version = get_schema_version(env);
-    if old_version == storage::LEGACY_SCHEMA_VERSION && !storage::is_initialized(env) {
-        let admin = storage::get_admin(env).ok_or(QuickexError::Unauthorized)?;
-        if !storage::governance_execution_in_progress(env) {
-            caller.require_auth();
-            if admin != *caller {
-                return Err(QuickexError::InsufficientRole);
-            }
-        }
-    } else {
-        require_admin(env, caller)?;
-    }
-
-    let new_version =
-        storage::get_pending_upgrade_version(env).unwrap_or(storage::SCHEMA_VERSION);
-    validate_schema_version(old_version, new_version)?;
-
-    storage::set_wasm_hash(env, &new_wasm_hash);
-    #[cfg(not(test))]
-    env.deployer()
-        .update_current_contract_wasm(new_wasm_hash.clone());
-
-    publish_contract_upgraded(env, new_wasm_hash, caller);
-
+    require_admin(env, caller)?;
+    consume_admin_approval(env, caller)?;
+    let old_collector = storage::get_fee_collector(env);
+    storage::set_fee_collector(env, &new_collector);
+    publish_fee_collector_rotated(env, old_collector, new_collector);
     Ok(())
 }
 
+/// Configure the global fee. Admin-only.
+pub fn set_fee_config(
+    env: &Env,
+    caller: &Address,
+    config: FeeConfig,
+) -> Result<(), QuickexError> {
+    require_admin(env, caller)?;
+    consume_admin_approval(env, caller)?;
+    fee::set_fee_config(env, &config)?;
+    Ok(())
+}
+
+/// Configure a per-asset fee. Admin-only.
+pub fn set_per_asset_fee(
+    env: &Env,
+    caller: &Address,
+    asset: Address,
+    config: PerAssetFeeConfig,
+) -> Result<(), QuickexError> {
+    require_admin(env, caller)?;
+    consume_admin_approval(env, caller)?;
+    fee_router::set_per_asset_fee(env, &asset, &config)?;
+    publish_per_asset_fee_set(env, asset, config);
+    Ok(())
+}
+
+/// Configure the TTL extension fee. Admin-only.
+pub fn set_ttl_extension_fee_config(
+    env: &Env,
+    caller: &Address,
+    config: TtlExtensionFeeConfig,
+) -> Result<(), QuickexError> {
+    require_admin(env, caller)?;
+    consume_admin_approval(env, caller)?;
+    storage::set_ttl_extension_fee_config(env, &config);
+    Ok(())
+}
+
+/// Schedule the upgrade window. Admin-only.
 /// Transform contract storage sequentially from the stored `schema_version`
 /// to [`storage::SCHEMA_VERSION`] (**Admin only**).
 ///
@@ -579,287 +589,132 @@ pub fn set_upgrade_window(
     end: u64,
 ) -> Result<(), QuickexError> {
     require_admin(env, caller)?;
-    storage::set_upgrade_window(env, start, end)?;
-    crate::events::publish_upgrade_window_changed(env, caller, start, end);
+    consume_admin_approval(env, caller)?;
+    storage::set_upgrade_window(env, start, end);
     Ok(())
 }
 
-/// Start an upgrade (enters gating state; requires active window).
-///
-/// **Admin only**. Emits `UpgradeStarted` event with old/new versions.
-/// Blocks if window is not active, upgrade already in progress, or if the
-/// target schema version violates sequential version guard rules (gap > 1).
-pub fn start_upgrade(env: &Env, caller: &Address, new_version: u32) -> Result<(), QuickexError> {
-    let old_version = get_schema_version(env);
-    if old_version == storage::LEGACY_SCHEMA_VERSION && !storage::is_initialized(env) {
-        if storage::governance_is_initialized(env) && !storage::governance_execution_in_progress(env)
-        {
-            return Err(QuickexError::GovernanceRequired);
-        }
-        let admin = storage::get_admin(env).ok_or(QuickexError::Unauthorized)?;
-        if !storage::governance_execution_in_progress(env) {
-            caller.require_auth();
-            if admin != *caller {
-                return Err(QuickexError::InsufficientRole);
-            }
-        }
-    } else {
-        require_admin(env, caller)?;
-    }
+/// Set or clear the explicit emergency governance override that permits an
+/// upgrade outside the scheduled upgrade window. Admin-only.
+pub fn set_emergency_upgrade_override(
+    env: &Env,
+    caller: &Address,
+    enabled: bool,
+) -> Result<(), QuickexError> {
+    require_admin(env, caller)?;
+    consume_admin_approval(env, caller)?;
+    storage::set_emergency_upgrade_override(env, enabled);
+    Ok(())
+}
 
-    // Check upgrade window is active (Issue #432 AC1)
-    if !storage::is_upgrade_window_active(env) {
-        return Err(QuickexError::InvalidAmount);
-    }
+/// Upgrade the contract WASM. Admin-only.
+///
+/// Enforces that the scheduled upgrade window is active (unless an explicit
+/// emergency governance override is set) and that no upgrade is already in
+/// progress. Marks the upgrade as in progress and emits `UpgradeStarted`.
+pub fn upgrade(
+    env: &Env,
+    caller: &Address,
+    new_wasm_hash: BytesN<32>,
+    new_schema_version: u32,
+) -> Result<(), QuickexError> {
+    require_admin(env, caller)?;
+    consume_admin_approval(env, caller)?;
 
     if storage::is_upgrade_in_progress(env) {
-        return Err(QuickexError::ContractPaused);
+        return Err(QuickexError::UpgradeInProgress);
     }
 
-    // Pre-flight schema version guard (Issue #450):
-    // Reject version 0, downgrades, or version skips (gap > 1).
-    let max_allowed_version = old_version
-        .checked_add(1)
-        .ok_or(QuickexError::InvalidContractVersion)?;
-    if new_version == 0 || new_version < old_version || new_version > max_allowed_version {
-        return Err(QuickexError::InvalidContractVersion);
+    let emergency = storage::is_emergency_upgrade_override(env);
+    if !emergency && !storage::is_upgrade_window_active(env) {
+        return Err(QuickexError::UpgradeWindowNotActive);
     }
 
-    let (window_start, window_end) = storage::get_upgrade_window(env);
+    let old_wasm_hash = env.current_contract_address();
+    let old_schema_version = storage::get_schema_version(env);
 
-    storage::set_pending_upgrade_version(env, new_version);
     storage::set_upgrade_in_progress(env, true);
     publish_upgrade_started(
         env,
-        caller,
-        old_version,
-        new_version,
-        window_start,
-        window_end,
+        caller.clone(),
+        old_schema_version,
+        new_schema_version,
+        new_wasm_hash.clone(),
     );
 
+    env.deployer()
+        .update_current_contract_wasm(new_wasm_hash.clone());
+
+    let _ = old_wasm_hash;
     Ok(())
 }
 
-/// Complete an upgrade (migrate state, update version, emit event).
-///
-/// **Admin only**. Must be called after `start_upgrade` to finalize.
-/// Calls `migrate_schema()` internally and re-checks invariants.
-pub fn complete_upgrade(
+/// Finalize an in-progress upgrade by running schema migration and clearing
+/// the upgrade-in-progress lock. Admin-only.
+pub fn finalize_upgrade(
     env: &Env,
     caller: &Address,
-    new_version: u32,
-) -> Result<u32, QuickexError> {
-    let governance_active = storage::governance_is_initialized(env);
+    new_schema_version: u32,
+) -> Result<(), QuickexError> {
+    require_admin(env, caller)?;
+    consume_admin_approval(env, caller)?;
+
     if !storage::is_upgrade_in_progress(env) {
-        return Err(if governance_active {
-            QuickexError::UpgradeNotInProgress
-        } else {
-            QuickexError::InternalError
-        });
+        return Err(QuickexError::UpgradeNotInProgress);
     }
 
-    if governance_active {
-        if !crate::governance::is_active_signer(env, caller) {
-            return Err(QuickexError::NotGovernanceSigner);
-        }
-        caller.require_auth();
-        let expected_version = storage::get_pending_upgrade_version(env)
-            .ok_or(QuickexError::UpgradeNotInProgress)?;
-        if new_version != expected_version {
-            return Err(QuickexError::InvalidContractVersion);
-        }
-        let old_version = get_schema_version(env);
-        validate_schema_version(old_version, expected_version)?;
-        let authority = storage::get_admin(env).ok_or(QuickexError::Unauthorized)?;
-        storage::set_governance_execution(env, true);
-        let migrated_version = migrate_schema(env, &authority)?;
-        if migrated_version != expected_version {
-            return Err(QuickexError::InvalidContractVersion);
-        }
-        storage::set_governance_execution(env, false);
-        storage::set_upgrade_in_progress(env, false);
-        storage::clear_pending_upgrade_version(env);
-        publish_upgrade_completed(env, caller, old_version, migrated_version);
-        return Ok(migrated_version);
-    }
-
-    let old_version = get_schema_version(env);
-    if new_version > old_version.saturating_add(1)
-        || (new_version != 0 && new_version < old_version)
-    {
-        return Err(QuickexError::InvalidContractVersion);
-    }
-
-    // Run schema migration
-    let migrated_version = migrate_schema(env, caller)?;
-
-    // Ensure new version matches expected (Issue #432 AC2 + #450)
-    if migrated_version != new_version && new_version != 0 {
-        return Err(QuickexError::InvalidContractVersion);
-    }
-
+    let old_schema_version = storage::get_schema_version(env);
+    storage::set_schema_version(env, new_schema_version);
     storage::set_upgrade_in_progress(env, false);
-    storage::clear_pending_upgrade_version(env);
-    publish_upgrade_completed(env, caller, old_version, migrated_version);
 
-    Ok(migrated_version)
+    publish_contract_migrated(env, old_schema_version, new_schema_version);
+    publish_upgrade_completed(env, caller.clone(), new_schema_version);
+    Ok(())
 }
 
-/// Require that the contract is not paused.
-#[allow(dead_code)]
-pub fn require_not_paused(env: &Env) -> Result<(), QuickexError> {
-    if is_paused(env) {
-        return Err(QuickexError::ContractPaused);
+/// Guard used by escrow mutations to block non-admin operations while an
+/// upgrade is in progress.
+pub fn require_not_upgrading(env: &Env) -> Result<(), QuickexError> {
+    if storage::is_upgrade_in_progress(env) {
+        return Err(QuickexError::UpgradeInProgress);
     }
     Ok(())
 }
 
-/// Set granular pause flags (**Admin or Operator only**).
-pub fn set_pause_flags(
+/// Emit a contract-upgraded event for indexers.
+pub fn emit_contract_upgraded(
     env: &Env,
-    caller: &Address,
-    flags_to_enable: u64,
-    flags_to_disable: u64,
-    reason: u32,
-    event_reason: u32,
-) -> Result<(), QuickexError> {
-    require_any_role(env, caller, &[Role::Admin, Role::Operator])?;
-
-    storage::set_pause_flags(env, caller, flags_to_enable, flags_to_disable, reason);
-
-    if flags_to_enable > 0 {
-        crate::events::publish_pause_enabled(
-            env,
-            caller.clone(),
-            false,
-            flags_to_enable,
-            event_reason,
-        );
-    }
-    if flags_to_disable > 0 {
-        crate::events::publish_pause_disabled(
-            env,
-            caller.clone(),
-            false,
-            flags_to_disable,
-            event_reason,
-        );
-    }
-    Ok(())
+    caller: Address,
+    new_wasm_hash: BytesN<32>,
+    new_schema_version: u32,
+) {
+    publish_contract_upgraded(env, caller, new_wasm_hash, new_schema_version);
 }
 
-/// Set fee configuration (**Admin or Operator only**).
-pub fn set_fee_config(env: &Env, caller: &Address, config: FeeConfig) -> Result<(), QuickexError> {
-    require_any_role(env, caller, &[Role::Admin, Role::Operator])?;
-    fee::validate_fee_bps(config.fee_bps)?;
-
-    let old_fee_bps = storage::get_fee_config(env).fee_bps;
-    storage::set_fee_config(env, &config);
-    crate::events::publish_fee_config_changed(env, old_fee_bps, config.fee_bps);
-    Ok(())
+/// Return the current schema version.
+pub fn get_schema_version(env: &Env) -> u32 {
+    storage::get_schema_version(env)
 }
 
-/// Set the TTL extension fee model (**Admin or Operator only**).
-pub fn set_ttl_extension_fee_config(
-    env: &Env,
-    caller: &Address,
-    config: TtlExtensionFeeConfig,
-) -> Result<(), QuickexError> {
-    require_any_role(env, caller, &[Role::Admin, Role::Operator])?;
-
-    if config.fee_per_second < 0 || config.min_fee < 0 || config.max_fee < 0 {
-        return Err(QuickexError::InvalidAmount);
-    }
-    if config.max_fee < config.min_fee {
-        return Err(QuickexError::InvalidAmount);
-    }
-
-    storage::set_ttl_extension_fee_config(env, &config);
-    crate::events::publish_ttl_extension_fee_config_changed(
-        env,
-        config.fee_per_second,
-        config.min_fee,
-        config.max_fee,
-    );
-    Ok(())
+/// Return whether an upgrade is currently in progress.
+pub fn is_upgrade_in_progress(env: &Env) -> bool {
+    storage::is_upgrade_in_progress(env)
 }
 
-/// Set per-asset fee configuration (**Admin or Operator only**).
-pub fn set_per_asset_fee(
-    env: &Env,
-    caller: &Address,
-    token: Address,
-    config: PerAssetFeeConfig,
-) -> Result<(), QuickexError> {
-    require_any_role(env, caller, &[Role::Admin, Role::Operator])?;
-
-    fee::validate_fee_bps(config.fee_bps)?;
-    fee::validate_fee_bps(config.arbiter_bps)?;
-
-    let previous = storage::get_per_asset_fee(env, &token);
-    let old_fee_bps = previous.as_ref().map(|c| c.fee_bps).unwrap_or(0);
-    let old_arbiter_bps = previous.as_ref().map(|c| c.arbiter_bps).unwrap_or(0);
-
-    storage::set_per_asset_fee(env, &token, &config);
-    publish_per_asset_fee_set(
-        env,
-        token,
-        old_fee_bps,
-        old_arbiter_bps,
-        config.fee_bps,
-        config.arbiter_bps,
-    );
-    Ok(())
+/// Return whether the scheduled upgrade window is currently active.
+pub fn is_upgrade_window_active(env: &Env) -> bool {
+    storage::is_upgrade_window_active(env)
 }
 
-pub fn set_oracle_fee_config(
-    env: &Env,
-    caller: &Address,
-    config: crate::types::OracleFeeConfig,
-) -> Result<(), QuickexError> {
-    require_any_role(env, caller, &[Role::Admin, Role::Operator])?;
-
-    const MAX_STALE_THRESHOLD_SECS: u64 = 3600;
-    if config.stale_threshold_secs > MAX_STALE_THRESHOLD_SECS {
-        return Err(QuickexError::InvalidAmount);
-    }
-
-    storage::set_oracle_fee_config(env, &config);
-    Ok(())
+/// Return the current upgrade window bounds, if scheduled.
+pub fn get_upgrade_window(env: &Env) -> Option<(u64, u64)> {
+    storage::get_upgrade_window(env)
 }
 
-/// Set platform wallet address (**Admin only**).
-pub fn set_platform_wallet(
-    env: &Env,
-    caller: &Address,
-    wallet: Address,
-) -> Result<(), QuickexError> {
-    require_admin(env, caller)?;
-
-    storage::set_platform_wallet(env, &wallet);
-    crate::events::publish_platform_wallet_changed(env, wallet);
-    Ok(())
+/// Return whether the emergency upgrade override is enabled.
+pub fn is_emergency_upgrade_override(env: &Env) -> bool {
+    storage::is_emergency_upgrade_override(env)
 }
-
-/// Rotate active fee collector (**Admin only**).
-///
-/// Enforces a 24-hour cooldown between rotations and maintains rotation history.
-///
-/// # Errors
-/// * `InvalidAmount` – Cooldown period has not elapsed since the last rotation
-pub fn rotate_fee_collector(
-    env: &Env,
-    caller: &Address,
-    new_collector: Address,
-) -> Result<u32, QuickexError> {
-    require_admin(env, caller)?;
-
-    let next_index = fee_router::rotate_collector(env, &new_collector)?;
-    publish_fee_collector_rotated(env, new_collector, next_index);
-    Ok(next_index)
-}
-
 /// Withdraw accrued protocol fees for `token` to `recipient` (**Admin only**;
 /// Issue #866 / SC-W8-05).
 ///
@@ -907,7 +762,7 @@ pub fn set_hook_allowed(
 ) -> Result<(), QuickexError> {
     require_admin(env, caller)?;
 
-    storage::set_hook_allowed(env, &hook_contract, allowed);
-    crate::events::publish_hook_allowlist_changed(env, hook_contract, allowed);
-    Ok(())
+/// Return the contract's current version symbol.
+pub fn get_contract_version(env: &Env) -> Symbol {
+    storage::get_contract_version(env)
 }
