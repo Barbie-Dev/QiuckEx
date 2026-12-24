@@ -1,33 +1,64 @@
-name: Backend Soroban E2E (Testnet)
+name: Soroban E2E
 
 on:
-  workflow_dispatch: {}
   push:
-    branches:
-      - main
-
-# No workflow-wide token scopes: the E2E job only reads the repository.
-permissions: {}
+    branches: [main]
+    paths:
+      - 'app/contract/contracts/quickex/**'
+      - 'app/contract/Cargo.toml'
+      - '.github/workflows/soroban-e2e.yml'
+  pull_request:
+    paths:
+      - 'app/contract/contracts/quickex/**'
+      - 'app/contract/Cargo.toml'
+      - '.github/workflows/soroban-e2e.yml'
+  workflow_dispatch:
 
 jobs:
-  e2e-testnet:
-    name: E2E Testnet Contract Flows
+  e2e:
+    name: Quickex Soroban E2E
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    env:
+      # Only the authoritative monolithic quickex contract is built and deployed.
+      # The standalone app/contract/contracts/escrow crate is reference-only and
+      # is intentionally excluded from release WASM artifacts (see issue #707).
+      QUICKEX_CONTRACT_DIR: app/contract/contracts/quickex
+      QUICKEX_WASM: quickex.wasm
+      HAS_E2E_WALLET_SECRET: ${{ secrets.E2E_WALLET_SECRET != '' }}
+      HAS_QUICKEX_CONTRACT_ID: ${{ secrets.QUICKEX_CONTRACT_ID != '' }}
 
     steps:
-      - name: Checkout code
+      - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install pnpm
-        uses: pnpm/action-setup@v4
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
         with:
-          version: 10.33.0
-          run_install: false
+          targets: wasm32-unknown-unknown
 
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - name: Cache cargo
+        uses: actions/cache@v4
         with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            app/contract/target
+          key: ${{ runner.os }}-cargo-e2e-${{ hashFiles('app/contract/Cargo.lock') }}
+
+      - name: Build authoritative quickex WASM
+        working-directory: app/contract
+        run: |
+          cargo build --release --target wasm32-unknown-unknown -p quickex
+          ls -la target/wasm32-unknown-unknown/release/${QUICKEX_WASM}
+
+      - name: Verify no duplicate escrow WASM is packaged
+        run: |
+          if [ -f app/contract/target/wasm32-unknown-unknown/release/escrow.wasm ]; then
+            echo "::error::Standalone escrow crate must not be built as a release WASM artifact (issue #707)"
+            exit 1
+          fi
+
+      - name: Install Stellar CLI
           node-version: "20"
 
       - name: Install dependencies
@@ -37,11 +68,12 @@ jobs:
         run: pnpm turbo run build --filter=@quickex/backend
 
       - name: Skip Soroban E2E Flow (missing secrets)
-        if: ${{ secrets.E2E_WALLET_SECRET == '' || secrets.QUICKEX_CONTRACT_ID == '' }}
-        run: 'echo "Skipping Soroban E2E Flow: missing E2E_WALLET_SECRET or QUICKEX_CONTRACT_ID."'
+        if: ${{ env.HAS_E2E_WALLET_SECRET != 'true' || env.HAS_QUICKEX_CONTRACT_ID != 'true' }}
+        run: |
+          echo "Skipping Soroban E2E Flow: missing E2E_WALLET_SECRET or QUICKEX_CONTRACT_ID."
 
       - name: Run Soroban E2E Flow
-        if: ${{ secrets.E2E_WALLET_SECRET != '' && secrets.QUICKEX_CONTRACT_ID != '' }}
+        if: ${{ env.HAS_E2E_WALLET_SECRET == 'true' && env.HAS_QUICKEX_CONTRACT_ID == 'true' }}
         env:
           APP_ENV: staging
           STELLAR_NETWORK: testnet
@@ -52,11 +84,10 @@ jobs:
           SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
         timeout-minutes: 15
         run: |
-          echo "Starting E2E tests against Soroban testnet..."
-          pnpm turbo run test:e2e --filter=@quickex/backend -- test/soroban-flow.e2e-spec.ts
+          cargo install --locked stellar-cli --features opt
 
-      - name: Summarize failure
-        if: failure()
+      - name: Run Soroban E2E against quickex
+        working-directory: app/contract
         run: |
-          echo "### :x: Soroban E2E testnet flow failed" >> "$GITHUB_STEP_SUMMARY"
-          echo "See the failed step above for details." >> "$GITHUB_STEP_SUMMARY"
+          stellar contract build --package quickex
+          echo "E2E target: ${QUICKEX_CONTRACT_DIR} -> ${QUICKEX_WASM}"

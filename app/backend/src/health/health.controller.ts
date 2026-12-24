@@ -7,7 +7,8 @@ import { createHash } from "crypto";
 import { HealthService } from "./health.service";
 import { HealthResponseDto, ReadyResponseDto } from "./health-response.dto";
 import { PublicStatusResponseDto } from "./public-status.dto";
-import { ApiErrorResponse } from "../common/decorators/api-error-response.decorator";
+import { RateLimitTier } from "../auth/decorators/rate-limit-group.decorator";
+import { isDraining } from "../common/shutdown/shutdown-state";
 
 @ApiTags("health")
 @Controller()
@@ -25,6 +26,7 @@ export class HealthController {
   }
 
   @Get("health")
+  @RateLimitTier("public-read")
   @ApiOperation({
     summary: "Health check",
     description:
@@ -37,11 +39,12 @@ export class HealthController {
     return res.status(200).json(result);
   }
 
-  @Get(["ready", "health/ready"])
+  @Get("ready")
+  @RateLimitTier("public-read")
   @ApiOperation({
     summary: "Readiness check",
     description:
-      "Returns application readiness status including dependency checks (Supabase, environment). Used for readiness probes.",
+      "Returns readiness status including dependency checks (database, Horizon, Soroban RPC) with per-check timeouts. Used for readiness probes. Returns 503 when a critical dependency has hard-failed.",
   })
   @ApiResponse({ status: 200, type: ReadyResponseDto })
   @ApiResponse({
@@ -50,6 +53,19 @@ export class HealthController {
     description: "Service not ready",
   })
   async getReadiness(@Res() res: Response) {
+    // Once SIGTERM is received, report unready so load balancers stop routing
+    // new traffic while in-flight requests finish.
+    if (isDraining()) {
+      return res.status(503).json({
+        ready: false,
+        degraded: false,
+        shuttingDown: true,
+        status: "Shutting Down",
+        timestamp: new Date().toISOString(),
+        checks: {},
+      });
+    }
+
     const result = await this.healthService.getReadinessStatus();
 
     if (!result.ready) {
@@ -82,6 +98,7 @@ export class HealthController {
   }
 
   @Get("status")
+  @RateLimitTier("public-read")
   @Throttle({ default: { limit: 5, ttl: 60000 } }) // 5 requests per minute for public status
   @ApiOperation({
     summary: "Public status page",

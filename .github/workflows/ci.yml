@@ -136,7 +136,7 @@ jobs:
       - name: Run migration and rollback unit test suite
         run: |
           node app/backend/scripts/verify-migrations.js
-          node --test scripts/rollback-migration.test.js
+          node --test scripts/rollback-migration.test.js app/backend/scripts/verify-migrations.lock-safety.test.js
 
       - name: Summarize failure
         if: failure()

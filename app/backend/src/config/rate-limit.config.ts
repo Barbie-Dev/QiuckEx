@@ -3,6 +3,7 @@ import { Injectable } from "@nestjs/common";
 import { AppConfigService } from "./app-config.service";
 
 export type RateLimitGroup = "public" | "authenticated" | "webhooks";
+export type RateLimitTier = "public-read" | "search" | "mutation" | "export";
 export type RateLimitWindow = "burst" | "sustained";
 export type RateLimitKeyType = "user_id" | "api_key" | "ip";
 
@@ -14,6 +15,7 @@ export type RateLimitProfileName =
   | "testnet";
 
 export const RATE_LIMIT_GROUP_METADATA_KEY = "rate_limit_group";
+export const RATE_LIMIT_TIER_METADATA_KEY = "rate_limit_tier";
 export const THROTTLER_BURST_NAME = "burst";
 export const THROTTLER_SUSTAINED_NAME = "sustained";
 
@@ -57,8 +59,14 @@ type GroupConfig = {
   sustained: GroupWindowConfig;
 };
 
+type TierConfig = {
+  burst: GroupWindowConfig;
+  sustained: GroupWindowConfig;
+};
+
 export type RateLimitConfig = {
   groups: Record<RateLimitGroup, GroupConfig>;
+  tiers: Record<RateLimitTier, TierConfig>;
   keyOrder: RateLimitKeyType[];
   allowlist: {
     cidrs: string[];
@@ -67,17 +75,7 @@ export type RateLimitConfig = {
   };
 };
 
-export type RateLimitOverrides = {
-  public: Partial<{ burst: number; burstTtlMs: number; sustained: number; sustainedTtlMs: number }>;
-  authenticated: Partial<{ burst: number; burstTtlMs: number; sustained: number; sustainedTtlMs: number }>;
-  webhooks: Partial<{ burst: number; burstTtlMs: number; sustained: number; sustainedTtlMs: number }>;
-  keyOrder: string;
-  allowlistCidrs: string;
-  allowlistApiKeys: string;
-  allowlistUserIds: string;
-};
-
-const DEFAULT_KEY_ORDER: RateLimitKeyType[] = ["user_id", "api_key", "ip"];
+const DEFAULT_KEY_ORDER: RateLimitKeyType[] = ["api_key", "user_id", "ip"];
 
 function parseKeyOrder(raw?: string): RateLimitKeyType[] {
   if (!raw) return DEFAULT_KEY_ORDER;
@@ -106,28 +104,21 @@ function numberOr(value: number | undefined, fallback: number): number {
     : fallback;
 }
 
-/**
- * Static default configuration used by middleware that cannot participate in
- * Nest DI (e.g. decorators, guards instantiated outside the container). These
- * are pure constants and do not read `process.env` at import time — the live,
- * environment-driven configuration is provided by RateLimitConfigService.
- */
-export const throttlerConfig: RateLimitConfig = (() => {
-  const defaults = RATE_LIMIT_PROFILES.testnet;
-  const burstTtlMs = Math.min(defaults.windowMs, 10_000);
+const TESTNET_TIER_PUBLIC_READ_BURST_LIMIT = 40;
+const TESTNET_TIER_PUBLIC_READ_SUSTAINED_LIMIT = 120;
+const TESTNET_TIER_SEARCH_BURST_LIMIT = 20;
+const TESTNET_TIER_SEARCH_SUSTAINED_LIMIT = 60;
+const TESTNET_TIER_MUTATION_BURST_LIMIT = 30;
+const TESTNET_TIER_MUTATION_SUSTAINED_LIMIT = 90;
+const TESTNET_TIER_EXPORT_BURST_LIMIT = 5;
+const TESTNET_TIER_EXPORT_SUSTAINED_LIMIT = 15;
 
-  const publicSustained = defaults.defaultLimit;
-  const publicBurst = Math.max(5, Math.round(publicSustained / 3));
-  const authSustained = publicSustained * 4;
-  const authBurst = Math.max(10, Math.round(authSustained / 3));
-  const webhookSustained = Math.max(10, Math.round(publicSustained * 3));
-  const webhookBurst = Math.max(10, Math.round(webhookSustained / 3));
-
-  return {
-    groups: {
-      public: {
-        burst: { limit: publicBurst, ttlMs: burstTtlMs },
-        sustained: { limit: publicSustained, ttlMs: defaults.windowMs },
+export const throttlerConfig: RateLimitConfig = {
+  groups: {
+    public: {
+      burst: {
+        limit: Number(process.env["RATE_LIMIT_PUBLIC_BURST_LIMIT"] ?? (isTestnet ? TESTNET_PUBLIC_BURST_LIMIT : 10)),
+        ttlMs: Number(process.env["RATE_LIMIT_PUBLIC_BURST_TTL_MS"] ?? 10_000),
       },
       authenticated: {
         burst: { limit: authBurst, ttlMs: burstTtlMs },
@@ -221,55 +212,57 @@ export class RateLimitConfigService {
         apiKeys: parseAllowlist<string>(overrides.allowlistApiKeys),
         userIds: parseAllowlist<string>(overrides.allowlistUserIds),
       },
-    };
-  }
-
-  getThrottlerModuleProfiles(): Array<{
-    name: string;
-    ttl: number;
-    limit: number;
-  }> {
-    return [
-      {
-        name: THROTTLER_BURST_NAME,
-        ttl: this.getGroupConfig("public", "burst").ttlMs,
-        limit: this.getGroupConfig("public", "burst").limit,
+    },
+  },
+  tiers: {
+    "public-read": {
+      burst: {
+        limit: Number(process.env["RATE_LIMIT_TIER_PUBLIC_READ_BURST_LIMIT"] ?? (isTestnet ? TESTNET_TIER_PUBLIC_READ_BURST_LIMIT : 20)),
+        ttlMs: Number(process.env["RATE_LIMIT_TIER_PUBLIC_READ_BURST_TTL_MS"] ?? 10_000),
       },
-      {
-        name: THROTTLER_SUSTAINED_NAME,
-        ttl: this.getGroupConfig("public", "sustained").ttlMs,
-        limit: this.getGroupConfig("public", "sustained").limit,
+      sustained: {
+        limit: Number(process.env["RATE_LIMIT_TIER_PUBLIC_READ_SUSTAINED_LIMIT"] ?? (isTestnet ? TESTNET_TIER_PUBLIC_READ_SUSTAINED_LIMIT : 60)),
+        ttlMs: Number(process.env["RATE_LIMIT_TIER_PUBLIC_READ_SUSTAINED_TTL_MS"] ?? 60_000),
       },
-    ];
-  }
-
-  private deriveGroupBaselines(): Record<RateLimitGroup, GroupConfig> {
-    const { defaultLimit, windowMs } = this.getProfile();
-    const burstTtlMs = Math.min(windowMs, 10_000);
-
-    const publicSustained = defaultLimit;
-    const publicBurst = Math.max(5, Math.round(publicSustained / 3));
-    const authSustained = publicSustained * 4;
-    const authBurst = Math.max(10, Math.round(authSustained / 3));
-    const webhookSustained = Math.max(10, Math.round(publicSustained * 3));
-    const webhookBurst = Math.max(10, Math.round(webhookSustained / 3));
-
-    return {
-      public: {
-        burst: { limit: publicBurst, ttlMs: burstTtlMs },
-        sustained: { limit: publicSustained, ttlMs: windowMs },
+    },
+    search: {
+      burst: {
+        limit: Number(process.env["RATE_LIMIT_TIER_SEARCH_BURST_LIMIT"] ?? (isTestnet ? TESTNET_TIER_SEARCH_BURST_LIMIT : 10)),
+        ttlMs: Number(process.env["RATE_LIMIT_TIER_SEARCH_BURST_TTL_MS"] ?? 10_000),
       },
-      authenticated: {
-        burst: { limit: authBurst, ttlMs: burstTtlMs },
-        sustained: { limit: authSustained, ttlMs: windowMs },
+      sustained: {
+        limit: Number(process.env["RATE_LIMIT_TIER_SEARCH_SUSTAINED_LIMIT"] ?? (isTestnet ? TESTNET_TIER_SEARCH_SUSTAINED_LIMIT : 30)),
+        ttlMs: Number(process.env["RATE_LIMIT_TIER_SEARCH_SUSTAINED_TTL_MS"] ?? 60_000),
       },
-      webhooks: {
-        burst: { limit: webhookBurst, ttlMs: burstTtlMs },
-        sustained: { limit: webhookSustained, ttlMs: windowMs },
+    },
+    mutation: {
+      burst: {
+        limit: Number(process.env["RATE_LIMIT_TIER_MUTATION_BURST_LIMIT"] ?? (isTestnet ? TESTNET_TIER_MUTATION_BURST_LIMIT : 15)),
+        ttlMs: Number(process.env["RATE_LIMIT_TIER_MUTATION_BURST_TTL_MS"] ?? 10_000),
       },
-    };
-  }
-}
+      sustained: {
+        limit: Number(process.env["RATE_LIMIT_TIER_MUTATION_SUSTAINED_LIMIT"] ?? (isTestnet ? TESTNET_TIER_MUTATION_SUSTAINED_LIMIT : 45)),
+        ttlMs: Number(process.env["RATE_LIMIT_TIER_MUTATION_SUSTAINED_TTL_MS"] ?? 60_000),
+      },
+    },
+    export: {
+      burst: {
+        limit: Number(process.env["RATE_LIMIT_TIER_EXPORT_BURST_LIMIT"] ?? (isTestnet ? TESTNET_TIER_EXPORT_BURST_LIMIT : 3)),
+        ttlMs: Number(process.env["RATE_LIMIT_TIER_EXPORT_BURST_TTL_MS"] ?? 10_000),
+      },
+      sustained: {
+        limit: Number(process.env["RATE_LIMIT_TIER_EXPORT_SUSTAINED_LIMIT"] ?? (isTestnet ? TESTNET_TIER_EXPORT_SUSTAINED_LIMIT : 10)),
+        ttlMs: Number(process.env["RATE_LIMIT_TIER_EXPORT_SUSTAINED_TTL_MS"] ?? 60_000),
+      },
+    },
+  },
+  keyOrder: parseKeyOrder(process.env["RATE_LIMIT_KEY_ORDER"]),
+  allowlist: {
+    cidrs: parseAllowlist<string>(process.env["RATE_LIMIT_ALLOWLIST_CIDRS"]),
+    apiKeys: parseAllowlist<string>(process.env["RATE_LIMIT_ALLOWLIST_API_KEYS"]),
+    userIds: parseAllowlist<string>(process.env["RATE_LIMIT_ALLOWLIST_USER_IDS"]),
+  },
+};
 
 export const throttlerModuleProfiles = [
   {

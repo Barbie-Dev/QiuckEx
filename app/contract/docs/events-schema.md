@@ -18,29 +18,71 @@ Indexers MUST read this field before decoding any other payload field.
 | Version | Description                                      |
 |---------|--------------------------------------------------|
 | 1       | Original schema – no `schema_version` field      |
-| 2       | Added `schema_version` to every payload; governance event types are additive |
+| 2       | Added `schema_version` to every event payload    |
+| 3       | Added deterministic `receipt_reference` to escrow lifecycle events (SC-W7-07) |
 
 ### Detecting the version
 
 - **v1 event**: `schema_version` key is absent from the data map.
 - **v2+ event**: `schema_version` key is present; value equals the version number.
 
-### Indexer migration plan (v1 → v2)
+### Indexer migration plan (v1 → v3)
 
 1. When processing an event, attempt to read `schema_version` from the data map.
 2. If absent → decode with the v1 decoder (legacy path).
-3. If present and `== 2` → decode known events with the v2 decoder; ignore unknown additive event types.
-4. If present and `> 2` → log a warning and skip until the indexer is updated.
+3. If present and `== 2` → decode with the v2 decoder.
+4. If present and `== 3` → decode with the v3 decoder.
+5. If present and `> 3` → log a warning and skip until the indexer is updated.
+   The reference implementation lives in
+   `app/backend/src/ingestion/soroban-event.parser.ts`.
+
+### Versioning policy — when the version MUST be incremented
+
+Bump `EVENT_SCHEMA_VERSION` in `src/events.rs` whenever ANY of the following
+changes land on any emitted event:
+
+| Change                                                        | Bump? |
+|---------------------------------------------------------------|-------|
+| Field added to or removed from any event payload              | YES   |
+| Field renamed (rename = remove + add)                         | YES   |
+| Field type or encoding changes (e.g. `u64` → `u128`)          | YES   |
+| Semantic meaning of an existing field changes                 | YES   |
+| Topic layout changes (namespace, event symbol, indexed order) | YES   |
+| New event type introduced                                     | NO*   |
+| Bug fix that does not alter payload/topic shape               | NO    |
+
+\* A new event type does not bump the version because existing decoders ignore
+unknown event names, but the new type MUST be registered in `EVENT_SCHEMAS`
+(`src/events.rs`), in the backend `QUICKEX_EVENT_SCHEMA_CONTRACTS`
+(`app/backend/src/ingestion/event-schema.ts`), and in the catalogue below.
+
+Rationale: indexers replay history across contract upgrades. Skipping a
+required bump silently corrupts historical replay; an unnecessary bump only
+costs indexers one extra decoder branch. When in doubt, bump.
+
+Release procedure:
+
+1. Increment `EVENT_SCHEMA_VERSION` in `src/events.rs`.
+2. Add the old version to `compatible_versions` for every affected event in
+   `EVENT_SCHEMAS` / `EVENT_COMPATIBILITY`, and mirror the change in the
+   backend `event-schema.ts`.
+3. Add a row to the version table above describing the change.
+4. Deploy indexer support for the new version BEFORE promoting the upgraded
+   contract; only then raise `MAX_SUPPORTED_SCHEMA_VERSION`
+   (`app/backend/src/ingestion/soroban-event.parser.ts`).
+5. Keep `test_event_schema_catalog_locks_canonical_topics_and_payloads`
+   green: its length assertion must equal the number of emitted event types,
+   guaranteeing every emitted event is version-checked.
 
 The canonical version constant lives in `src/events.rs`:
 
 ```rust
-pub const EVENT_SCHEMA_VERSION: u32 = 2;
+pub const EVENT_SCHEMA_VERSION: u32 = 3;
 ```
 
-Golden tests in `src/test.rs` (`golden_schema_v2` module) lock every topic and
-payload key. Any schema drift will cause those tests to fail, preventing
-accidental breakage.
+Golden tests in `src/test.rs` (`test_event_schema_catalog_*`,
+`test_event_snapshot_*`) lock every topic and payload key. Any schema drift
+will cause those tests to fail, preventing accidental breakage.
 
 ---
 
@@ -77,6 +119,22 @@ accidental breakage.
    - Topic[2] = `stealth_address` (BytesN<32>)
    - Topic[3] = `eph_pub` or `recipient`
    - Data = `schema_version`, domain-specific fields, `timestamp`
+
+## Receipt references (v3)
+
+Since schema v3, escrow lifecycle events carry a deterministic
+`receipt_reference: BytesN<32>` payload field so off-chain receipt generation
+can align with on-chain outcomes reliably. See
+[`RECEIPT_REFERENCE_EVENTS.md`](./RECEIPT_REFERENCE_EVENTS.md) for the full
+design, derivation, and backend compatibility notes.
+
+Affected events:
+
+- `EscrowDeposited` (create)
+- `EscrowWithdrawn` (release)
+- `EscrowFinalized` (release)
+- `EscrowRefunded` (refund)
+- `RefundFinalized` (refund)
 
 ---
 
@@ -131,6 +189,16 @@ All governance events must be emitted only after validation succeeds. Any direct
 - `EscrowDisputed`
   - Topics: `TOPIC_ESCROW`, `EscrowDisputed`, `escrow_id`, `arbiter`
   - Data: `schema_version`, `timestamp`
+  - Single-arbiter escrows only: the `arbiter` topic is a required `Address`.
+
+- `MultiSigEscrowDisputed`
+  - Topics: `TOPIC_DISPUTE`, `MultiSigEscrowDisputed`, `escrow_id`
+  - Data: `arbiters`, `arbiter_threshold`, `schema_version`, `timestamp`
+  - Emitted instead of `EscrowDisputed` for escrows created by
+    `deposit_multi_sig`, which deliberately name no single arbiter. Indexers
+    that key on the `EscrowDisputed` name alone will not see multi-sig
+    disputes opening. Additive only — no existing event changed shape, so
+    the schema version is unchanged.
 
 ### Admin
 
@@ -181,6 +249,15 @@ All governance events must be emitted only after validation succeeds. Any direct
 - `ContractMigrated`
   - Topics: `TOPIC_ADMIN`, `ContractMigrated`, `admin`
   - Data: `schema_version`, `from_version`, `to_version`, `timestamp`
+
+- `UpgradeStarted`
+  - Topics: `TOPIC_ADMIN`, `UpgradeStarted`, `admin`
+  - Data: `schema_version`, `old_version`, `new_version`, `window_start`,
+    `window_end`, `timestamp`
+
+- `UpgradeCompleted`
+  - Topics: `TOPIC_ADMIN`, `UpgradeCompleted`, `admin`
+  - Data: `schema_version`, `old_version`, `new_version`, `timestamp`
 
 - `FeeConfigChanged`
   - Topics: `TOPIC_ADMIN`, `FeeConfigChanged`

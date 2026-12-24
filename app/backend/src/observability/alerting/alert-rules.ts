@@ -72,16 +72,18 @@ export const ALERT_RULES: readonly AlertRule[] = [
       "considering a replay.",
     forSamples: 2,
     evaluate: async (input) => {
-      const value = await input.registry.gauge("indexer_lag_ledgers");
+      // Reads the committed alert level (after sustained-duration hysteresis,
+      // issue #743), not the raw lag, so a one-poll spike cannot page.
+      const value = await input.registry.gauge("indexer_lag_alert_level");
       if (value === null) return null;
 
       return {
         value,
-        threshold: input.indexerLagThresholdLedgers,
-        unit: "ledgers",
+        threshold: 2,
+        unit: "level",
         detail:
-          `indexer_lag_ledgers vs threshold ` +
-          `${input.indexerLagThresholdLedgers}`,
+          `indexer_lag_alert_level (0=ok, 1=warning, 2=critical) ` +
+          `vs critical level 2`,
       };
     },
   },

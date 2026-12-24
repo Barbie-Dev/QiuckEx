@@ -6,6 +6,7 @@ import { RecurringLinkTemplateRepository, DbRecurringLinkTemplate } from './recu
 import { JobQueueService } from '../job-queue/job-queue.service';
 import { JobType, TemplateExecutionPayload } from '../job-queue/types';
 import { TemplateStatus } from './dto/recurring-link-template.dto';
+import { DistributedCronLock } from '../common/locks';
 
 // Define the cron parser interface for better type safety
 interface CronSchedule {
@@ -53,6 +54,7 @@ export class RecurringLinkTemplateScheduler implements OnModuleInit {
    * Check and execute due template-based recurring link generation every minute
    */
   @Cron(CronExpression.EVERY_MINUTE)
+  @DistributedCronLock({ windowMs: 60000 })
   async checkAndExecuteScheduledTemplates(): Promise<void> {
     try {
       this.logger.debug('Checking for scheduled template executions...');
@@ -82,6 +84,7 @@ export class RecurringLinkTemplateScheduler implements OnModuleInit {
    * Refresh active templates cache every 5 minutes to pick up new/updated templates
    */
   @Cron(CronExpression.EVERY_5_MINUTES)
+  @DistributedCronLock({ windowMs: 300000 })
   async refreshActiveTemplates(): Promise<void> {
     try {
       this.logger.debug('Refreshing active templates cache...');
@@ -129,6 +132,7 @@ export class RecurringLinkTemplateScheduler implements OnModuleInit {
    * Clean up old template executions every hour to prevent table bloat
    */
   @Cron(CronExpression.EVERY_HOUR)
+  @DistributedCronLock({ windowMs: 3600000 })
   async cleanupOldExecutions(): Promise<void> {
     try {
       this.logger.debug('Running template execution cleanup...');

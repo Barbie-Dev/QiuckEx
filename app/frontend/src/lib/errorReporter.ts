@@ -1,3 +1,4 @@
+import { logWarning } from "@/lib/logger";
 export type ErrorContext = {
   requestId?: string;
   correlationId?: string;
@@ -39,7 +40,10 @@ function redactString(value: string): string {
 
 export function redactPII(value: unknown): unknown {
   if (typeof value === "string") {
-    return redactString(value);
+    return value
+      .replace(CARD_RE, "[REDACTED_CARD]")
+      .replace(EMAIL_RE, "[REDACTED_EMAIL]")
+      .replace(PHONE_RE, "[REDACTED_PHONE]");
   }
 
   if (Array.isArray(value)) {
@@ -99,14 +103,81 @@ export function sanitizeTelemetryError(error: unknown): Error {
   return safeError;
 }
 
+// Secret-bearing material that must never leave the browser in a telemetry
+// payload (INV-19, docs/PRIVACY-FIELD-INVENTORY.md).
+const SECRET_STRKEY_RE = /\bS[A-Z2-7]{55}\b/g;
+// Signed/unsigned transaction envelopes are base64 XDR; envelopes start "AAAA".
+const XDR_BLOB_RE = /\bAAAA[A-Za-z0-9+/]{40,}={0,2}/g;
+// Credential headers, with or without a scheme such as "Bearer".
+const CREDENTIAL_HEADER_RE =
+  /((?:x-api-key|authorization|api[-_]?key)["']?\s*[:=]\s*["']?(?:(?:bearer|basic|token)\s+)?)[^\s"',;&}]+/gi;
+const SENSITIVE_QUERY_PARAM_RE = /([?&](?:memo|signature|sig|token|api[-_]?key)=)[^&\s"'<>#]+/gi;
+// Object keys whose values are always replaced, regardless of content.
+const SCRUB_KEY_RE = /authorization|x-api-key|api[-_]?key|secret|private[-_]?key|signature|token|password|xdr|envelope/i;
+
+/**
+ * Redacts secret material from free text: Stellar secret keys, XDR blobs,
+ * credential headers, sensitive query parameters and email addresses.
+ */
+export function scrubSensitiveText(value: string): string {
+  return value
+    .replace(SECRET_STRKEY_RE, "[REDACTED_SECRET_KEY]")
+    .replace(XDR_BLOB_RE, "[REDACTED_XDR]")
+    .replace(CREDENTIAL_HEADER_RE, (_match, prefix: string) => `${prefix}[REDACTED]`)
+    .replace(SENSITIVE_QUERY_PARAM_RE, (_match, prefix: string) => `${prefix}[REDACTED]`)
+    .replace(EMAIL_RE, "[REDACTED_EMAIL]");
+}
+
+function scrubDeep(value: unknown): unknown {
+  if (typeof value === "string") return scrubSensitiveText(value);
+  if (Array.isArray(value)) return value.map(scrubDeep);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.entries(value).map(([key, child]) => [
+        key,
+        SCRUB_KEY_RE.test(key) ? "[REDACTED]" : scrubDeep(child),
+      ])
+    );
+  }
+  return value;
+}
+
+/**
+ * Mandatory last step before any error payload is transmitted. Every string
+ * and object key in the payload is scrubbed; correlation and request IDs are
+ * not matched by the patterns, so they survive for backend debugging.
+ */
+export function beforeSend<T>(payload: T): T {
+  return scrubDeep(payload) as T;
+}
+
+const OPT_OUT_STORAGE_KEY = "quickex.errorReporting.optOut";
+
+function userHasOptedOut(): boolean {
+  if (typeof window === "undefined") return false;
+  try {
+    return window.localStorage.getItem(OPT_OUT_STORAGE_KEY) === "true";
+  } catch {
+    // Storage unavailable (private mode, blocked cookies): honour the safe default.
+    return true;
+  }
+}
+
 class ErrorReporter {
   async captureError(error: Error, context?: ErrorContext): Promise<void> {
     const enabled = process.env.NEXT_PUBLIC_ERROR_REPORTING_ENABLED === "true";
     const environment = process.env.NEXT_PUBLIC_VERCEL_ENV || process.env.NODE_ENV || "unknown";
+
+    // Check gates before doing any work so a disabled reporter emits nothing.
+    if (!enabled || environment === "development" || userHasOptedOut()) {
+      console.warn("Client error reporting is disabled.");
+      return;
+    }
+
     const appVersion = process.env.NEXT_PUBLIC_APP_VERSION || "unknown";
     const safeError = sanitizeTelemetryError(error);
     const safeContext = sanitizeTelemetryContext(context);
-    const errorPayload = {
+    const errorPayload = beforeSend({
       timestamp: new Date().toISOString(),
       error: {
         name: safeError.name,
@@ -119,16 +190,17 @@ class ErrorReporter {
       },
       appVersion,
       environment,
+    });
     };
 
     if (!enabled || environment === "development") {
-      console.warn("Client error reporting is disabled.");
+      logWarning("Client error reporting is disabled.");
       return;
     }
 
     const url = process.env.NEXT_PUBLIC_ERROR_REPORTING_URL;
     if (!url) {
-      console.warn("Client error reporting URL is not configured.");
+      logWarning("Client error reporting URL is not configured.");
       return;
     }
 
@@ -141,10 +213,10 @@ class ErrorReporter {
         body: JSON.stringify(errorPayload),
       });
       if (!response.ok) {
-        console.warn(`Client error report failed with status ${response.status}.`);
+        logWarning(`Client error report failed with status ${response.status}.`);
       }
     } catch (sendError) {
-      console.warn("Failed to send client error report.");
+      logWarning("Failed to send client error report.");
     }
   }
 }

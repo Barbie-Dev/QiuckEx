@@ -1,0 +1,62 @@
+name: Chaos Resilience
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      request_timeout_ms:
+        description: "Per-request fault timeout budget in milliseconds"
+        required: false
+        default: "2500"
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  chaos-resilience:
+    name: Fault-injection resilience suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "pnpm"
+
+      - name: Install backend dependencies
+        run: pnpm install --frozen-lockfile --filter @quickex/backend...
+
+      - name: Build backend
+        run: pnpm --filter @quickex/backend run build
+
+      - name: Run chaos resilience suite
+        id: chaos
+        timeout-minutes: 4
+        env:
+          CHAOS_REQUEST_TIMEOUT_MS: ${{ inputs.request_timeout_ms || '2500' }}
+        run: node scripts/chaos/run-chaos.mjs --report-dir chaos-reports
+
+      - name: Publish resilience summary
+        if: always()
+        run: node scripts/chaos/print-summary.mjs chaos-reports/chaos-report.json >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload chaos reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: chaos-resilience-report
+          path: chaos-reports/**
+          if-no-files-found: warn
+          retention-days: 7

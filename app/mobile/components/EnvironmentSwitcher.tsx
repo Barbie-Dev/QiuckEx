@@ -9,6 +9,9 @@ import {
 
 import { useEnvironment } from '../contexts/EnvironmentContext';
 import { useSession } from '../contexts/SessionContext';
+import { Alert } from 'react-native';
+import { isDebugSurfaceAllowed, pendingQueueCount } from '../services/network-switch-guard';
+import { useSessionOptional } from '../contexts/SessionContext';
 import { useTheme } from '../src/theme/ThemeContext';
 
 /**
@@ -31,12 +34,34 @@ export function EnvironmentSwitcher() {
     isFetchingMetadata,
   } = useEnvironment();
   const { fetchSession } = useSession();
+  const allowed = isDebugSurfaceAllowed();
+
+  const requestSwitch = async (id: typeof currentId) => {
+    if (id === currentId) return;
+    const pending = await pendingQueueCount();
+    if (pending === 0) {
+      void switchEnvironment(id);
+      return;
+    }
+    Alert.alert(
+      'Discard queued actions?',
+      `${pending} offline action(s) are pending. Switching network discards them; they will never be sent to the new network.`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        { text: 'Switch and discard', style: 'destructive', onPress: () => void switchEnvironment(id) },
+      ],
+    );
+  };
+  const session = useSessionOptional();
+  const fetchSession = session?.fetchSession;
 
   useEffect(() => {
-    if (currentId !== 'production') {
+    if (currentId !== 'production' && fetchSession) {
       void fetchSession();
     }
   }, [currentId, fetchSession]);
+
+  if (!allowed) return null;
 
   return (
     <View
@@ -74,7 +99,7 @@ export function EnvironmentSwitcher() {
                 },
               ]}
               onPress={() => {
-                switchEnvironment(env.id);
+                void requestSwitch(env.id);
               }}
             >
               <View style={styles.environmentInfo}>
@@ -315,6 +340,9 @@ const styles = StyleSheet.create({
   metadataValue: {
     fontSize: 13,
     fontWeight: '700',
+  },
+  metadataText: {
+    fontSize: 13,
   },
   compatibilityBadge: {
     borderRadius: 8,

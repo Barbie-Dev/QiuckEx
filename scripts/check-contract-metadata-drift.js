@@ -8,6 +8,12 @@ const PASSPHRASES = {
   mainnet: 'Public Global Stellar Network ; September 2015',
 };
 
+// The monolithic `quickex` crate is the single authoritative deployable contract.
+// The standalone `app/contract/contracts/escrow` crate is reference-only and must
+// never appear in release manifests or environment registries.
+const AUTHORITATIVE_CONTRACT = 'quickex';
+const DEPRECATED_CONTRACTS = new Set(['escrow']);
+
 function validateRegistry(registry, sourceVersions) {
   if (registry.application !== 'quickex') {
     throw new Error('Environment registry application must be quickex');
@@ -35,6 +41,12 @@ function validateRegistry(registry, sourceVersions) {
     }
 
     for (const contract of contracts) {
+      if (DEPRECATED_CONTRACTS.has(contract.name)) {
+        throw new Error(`${network}/${contract.name} is a deprecated reference-only contract and must not be registered for release`);
+      }
+      if (contract.name !== AUTHORITATIVE_CONTRACT) {
+        throw new Error(`${network}/${contract.name} is not the authoritative ${AUTHORITATIVE_CONTRACT} contract`);
+      }
       if (!Number.isInteger(contract.contract_version) || contract.contract_version < 1) {
         throw new Error(`${network}/${contract.name} is missing a valid contract_version`);
       }
@@ -93,7 +105,7 @@ function main() {
   const registryPath = path.join(ROOT, 'app/contract/documentation/environment-registry.toml');
   const registry = toml.parse(fs.readFileSync(registryPath, 'utf8'));
   const deployedCount = validateRegistry(registry, readSourceVersions());
-  console.log(`Contract metadata drift check passed (${deployedCount} deployment record(s); gated networks excluded).`);
+  console.log(`Contract metadata drift check passed (${deployedCount} deployment record(s) for authoritative ${AUTHORITATIVE_CONTRACT} contract; gated networks excluded).`);
 }
 
 if (require.main === module) {
@@ -105,4 +117,4 @@ if (require.main === module) {
   }
 }
 
-module.exports = { validateRegistry };
+module.exports = { validateRegistry, AUTHORITATIVE_CONTRACT, DEPRECATED_CONTRACTS };

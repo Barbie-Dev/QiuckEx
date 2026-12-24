@@ -3,6 +3,12 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { getQuickexApiBase } from '@/lib/api';
 import { useFocusTrap } from '@/hooks/useFocusTrap';
+import { DeliveryInspectorSections } from './DeliveryInspectorSections';
+import {
+  DEFAULT_WEBHOOK_API_VERSION_LABEL,
+  redeliveryFeedbackFromError,
+  type RedeliveryFeedback,
+} from '@/lib/webhookInspector';
 
 type WebhookStatus = 'active' | 'disabled';
 type DeliveryStatus = 'sent' | 'failed' | 'pending' | 'dlq' | 'success' | 'failure' | string;
@@ -16,6 +22,8 @@ type Webhook = {
   signingSecret?: string;
   secretPreview?: string;
   minAmountStroops?: string;
+  apiVersion?: string;
+  previousSecretExpiresAt?: string | null;
   createdAt?: string;
   updatedAt?: string;
 };
@@ -107,6 +115,8 @@ type WebhookApiResponse = {
   events: string[] | null;
   minAmountStroops: string;
   enabled: boolean;
+  apiVersion?: string;
+  previousSecretExpiresAt?: string | null;
   createdAt: string;
   updatedAt: string;
 };
@@ -261,6 +271,8 @@ function toWebhook(row: WebhookApiResponse): Webhook {
     signingSecret: row.secret,
     secretPreview: redactSecret(row.secret),
     minAmountStroops: row.minAmountStroops,
+    apiVersion: row.apiVersion,
+    previousSecretExpiresAt: row.previousSecretExpiresAt ?? null,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -371,6 +383,16 @@ export default function WebhooksPage() {
   const [isDetailDrawerOpen, setIsDetailDrawerOpen] = useState(false);
   const createModalRef = useFocusTrap<HTMLDivElement>(isCreateModalOpen, () => setIsCreateModalOpen(false));
   const detailDrawerRef = useFocusTrap<HTMLDivElement>(isDetailDrawerOpen, () => setIsDetailDrawerOpen(false));
+  // Feedback is tagged with its delivery id so it never shows on a different delivery.
+  const [redeliveryFeedback, setRedeliveryFeedback] = useState<{ deliveryId: string; feedback: RedeliveryFeedback } | null>(null);
+  const [now, setNow] = useState(() => Date.now());
+
+  // Tick once a second while the drawer is open so cooldown and rotation countdowns stay live.
+  useEffect(() => {
+    if (!isDetailDrawerOpen) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(timer);
+  }, [isDetailDrawerOpen]);
 
   useEffect(() => {
     setPublicKey(resolveInitialPublicKey());
@@ -622,9 +644,12 @@ export default function WebhooksPage() {
         },
       );
       setNotice(`${result.message}${result.replayId ? ` Replay ID: ${result.replayId}.` : ''}`);
+      setRedeliveryFeedback({ deliveryId: delivery.id, feedback: { kind: 'queued', message: result.message } });
       await loadData();
     } catch (err) {
-      setError((err as Error).message);
+      const message = (err as Error).message;
+      setRedeliveryFeedback({ deliveryId: delivery.id, feedback: redeliveryFeedbackFromError(message) });
+      setError(message);
     } finally {
       setActionLoading(null);
     }
@@ -1179,7 +1204,7 @@ export default function WebhooksPage() {
                   </div>
                   <div className="sm:col-span-2">
                     <span className="text-xs text-subtle">Header Signature Context</span>
-                    <p className="font-mono text-xs text-muted">X-QX-Signature: t={Date.parse(selectedDelivery.createdAt)},v1=••••••••••••••••</p>
+                    <p className="font-mono text-xs text-muted">X-QuickEx-Signature: sha256=••••••••••••••••  (timestamp in X-QuickEx-Timestamp)</p>
                   </div>
                 </div>
               </div>
@@ -1238,6 +1263,18 @@ export default function WebhooksPage() {
                   {redactSensitiveText(selectedDeliveryDetail?.responseBody ?? selectedDelivery.responseBody ?? selectedDelivery.lastError ?? 'No response body returned')}
                 </pre>
               </div>
+
+              {/* Section 6: Quarantine, redelivery, headers, rotation and verification snippets */}
+              <DeliveryInspectorSections
+                delivery={selectedDelivery}
+                detail={selectedDeliveryDetail}
+                apiVersion={selectedWebhook?.apiVersion ?? DEFAULT_WEBHOOK_API_VERSION_LABEL}
+                previousSecretExpiresAt={selectedWebhook?.previousSecretExpiresAt ?? null}
+                now={now}
+                feedback={redeliveryFeedback?.deliveryId === selectedDelivery.id ? redeliveryFeedback.feedback : null}
+                redeliverBusy={actionLoading === `replay:${selectedDelivery.id}`}
+                onRedeliver={() => handleReplayDelivery(selectedDelivery)}
+              />
             </div>
           </div>
         </div>

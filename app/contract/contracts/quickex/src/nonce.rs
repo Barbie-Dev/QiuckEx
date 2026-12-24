@@ -104,7 +104,23 @@ pub enum ActionType {
     StealthWithdraw,
     SetPrivacy,
     Upgrade,
+    /// Multi-sig deposit (`lib.rs::deposit_multi_sig`).
+    DepositMultiSig,
+    /// Batch deposit (`lib.rs::batch_create`).
+    BatchCreate,
+    /// Batch release / withdraw (`lib.rs::batch_release`).
+    BatchRelease,
+    /// Batch refund (`lib.rs::batch_refund`).
+    BatchRefund,
 }
+
+// NOTE ON VARIANT ORDER
+// The enum's XDR discriminants are part of the persistent
+// `NonceKey::Used(signer, nonce, action)` key, so a new variant MUST be
+// appended last. Inserting one anywhere else would silently re-map nonces that
+// were already consumed under the old numbering and re-open their replay
+// window for every signature ever issued. Append only — never reorder, never
+// insert.
 
 impl ActionType {
     /// Returns the byte-encoded action tag used in the canonical payload.
@@ -124,6 +140,10 @@ impl ActionType {
             ActionType::StealthWithdraw => b"STEALTH_WITHDRAW",
             ActionType::SetPrivacy => b"SET_PRIVACY",
             ActionType::Upgrade => b"UPGRADE",
+            ActionType::DepositMultiSig => b"DEPOSIT_MULTI_SIG",
+            ActionType::BatchCreate => b"BATCH_CREATE",
+            ActionType::BatchRelease => b"BATCH_RELEASE",
+            ActionType::BatchRefund => b"BATCH_REFUND",
         }
     }
 }
@@ -215,56 +235,58 @@ pub fn is_nonce_used(env: &Env, signer: &Address, nonce: u64, action: ActionType
 /// Build the canonical v2 signed payload envelope.
 ///
 /// Returns the full byte payload that off-chain signers MUST hash with SHA256
-/// and sign with their ed25519 key.  The returned [`Bytes`] contains:
+/// to obtain the digest they sign. The encoding is:
 ///
 /// ```text
-/// DOMAIN_TAG || be32(len(contract_id)) || contract_id_xdr
-///     || be32(len(network)) || network_passphrase
-///     || be32(len(action)) || action_bytes
-///     || be64(nonce) || be64(valid_until)
+/// DOMAIN_TAG ("QUICKEX::SIGNED_PAYLOAD::v2")
+/// || be32(len(contract_id_xdr)) || contract_id_xdr
+/// || be32(len(network_id))      || network_id
+/// || be32(len(action_type))     || action_type
+/// || be64(nonce)
+/// || be64(valid_until)
 /// ```
 ///
-/// Callers may append additional application-specific data after `valid_until`
-/// before hashing.
+/// `contract_id_xdr` is the XDR encoding of `env.current_contract_address()`
+/// and `network_id` is `env.ledger().network_id()` (the 32-byte network
+/// passphrase hash). Binding both values guarantees that a signature
+/// authorized on one network or contract cannot be replayed on another.
 pub fn build_canonical_payload(
     env: &Env,
     action: ActionType,
     nonce: u64,
     valid_until: u64,
 ) -> Bytes {
-    use soroban_sdk::xdr::ToXdr;
-
     let mut payload = Bytes::new(env);
 
-    // 1 — Domain tag.
-    payload.append(&Bytes::from_slice(env, SIGNED_PAYLOAD_DOMAIN_TAG));
+    // Domain tag
+    payload.append_slice(SIGNED_PAYLOAD_DOMAIN_TAG);
 
-    // 2 — Contract ID (length-prefixed XDR).
-    let contract_xdr = env.current_contract_address().to_xdr(env);
-    append_len_prefixed(env, &mut payload, &contract_xdr);
+    // Contract address (chain-ID binding)
+    let contract_id = env.current_contract_address().to_xdr(env);
+    payload.append_slice(&(contract_id.len() as u32).to_be_bytes());
+    payload.append(&contract_id);
 
-    // 3 — Network passphrase (length-prefixed).
-    let passphrase = env.ledger().network_id();
-    let passphrase_bytes: Bytes = passphrase.into();
-    append_len_prefixed(env, &mut payload, &passphrase_bytes);
+    // Network ID (network passphrase binding)
+    let network_id = env.ledger().network_id();
+    payload.append_slice(&(network_id.len() as u32).to_be_bytes());
+    payload.append_slice(&network_id.to_array());
 
-    // 4 — Action type (length-prefixed).
+    // Action type
     let action_bytes = action.as_bytes();
-    append_len_prefixed(env, &mut payload, &Bytes::from_slice(env, action_bytes));
+    payload.append_slice(&(action_bytes.len() as u32).to_be_bytes());
+    payload.append_slice(action_bytes);
 
-    // 5 — Nonce as big-endian u64.
-    payload.append(&Bytes::from_array(env, &nonce.to_be_bytes()));
-
-    // 6 — Valid-until as big-endian u64.
-    payload.append(&Bytes::from_array(env, &valid_until.to_be_bytes()));
+    // Nonce and expiry
+    payload.append_slice(&nonce.to_be_bytes());
+    payload.append_slice(&valid_until.to_be_bytes());
 
     payload
 }
 
-/// Convenience: return the SHA256 hash of [`build_canonical_payload`].
+/// Hash the canonical v2 payload with SHA256.
 ///
-/// This is the exact value the off-chain signer signs.  Off-chain code
-/// should mirror this function exactly.
+/// This is the digest that off-chain signers sign and that on-chain
+/// verification compares against.
 pub fn hash_canonical_payload(
     env: &Env,
     action: ActionType,
@@ -275,32 +297,10 @@ pub fn hash_canonical_payload(
     env.crypto().sha256(&payload).into()
 }
 
-/// Legacy v1 domain prefix (contract_id || network_passphrase).
-///
-/// Provided for migration compatibility.  New code MUST use
-/// [`build_canonical_payload`] instead.
+/// Legacy v1 domain prefix retained for backward compatibility with existing
+/// test fixtures. New code MUST use [`build_canonical_payload`].
 pub fn domain_prefix_v1(env: &Env) -> Bytes {
-    use soroban_sdk::xdr::ToXdr;
-
-    let contract_bytes = env.current_contract_address().to_xdr(env);
-    let passphrase: Bytes = env.ledger().network_id().into();
-
     let mut prefix = Bytes::new(env);
-    prefix.append(&contract_bytes);
-    prefix.append(&passphrase);
+    prefix.append_slice(b"QUICKEX::SIGNED_PAYLOAD::v1");
     prefix
-}
-
-// ---------------------------------------------------------------------------
-// Internal helpers
-// ---------------------------------------------------------------------------
-
-/// Append `field` to `payload` with a 4-byte big-endian length prefix.
-///
-/// The prefix makes field boundaries unambiguous, so two distinct tuples
-/// cannot produce the same serialized payload.
-fn append_len_prefixed(env: &Env, payload: &mut Bytes, field: &Bytes) {
-    let len = field.len();
-    payload.append(&Bytes::from_array(env, &len.to_be_bytes()));
-    payload.append(field);
 }

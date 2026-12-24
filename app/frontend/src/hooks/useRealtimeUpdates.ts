@@ -54,6 +54,22 @@ function parseBidUpdate(raw: string): BidUpdate | null {
     };
     if (typeof data.listingId !== "string" || typeof data.newBid !== "number") {
       return null;
+class MockWebSocket {
+  private listeners: ((update: BidUpdate) => void)[] = [];
+  private subscribedListings: Set<string> = new Set();
+  private intervalId: NodeJS.Timeout | null = null;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private isConnected = false;
+  private reconnectBackoffMs = 1000;
+  private maxReconnectBackoffMs = 15000;
+  private lastEventAt = 0;
+
+  connect() {
+    this.isConnected = true;
+    this.reconnectBackoffMs = 1000;
+
+    if (this.intervalId) {
+      clearInterval(this.intervalId);
     }
     const timestamp = new Date(typeof data.timestamp === "string" ? data.timestamp : Date.now());
     if (Number.isNaN(timestamp.getTime())) return null;
@@ -80,6 +96,18 @@ export function useRealtimeUpdates(accountKey?: string | null): RealtimeUpdatesH
   const [subscriptions, setSubscriptions] = useState<string[]>([]);
   const [paused, setPaused] = useState(false);
   const listenersRef = useRef(new Set<(update: BidUpdate) => void>());
+  disconnect() {
+    this.isConnected = false;
+    if (this.intervalId) {
+      clearInterval(this.intervalId);
+      this.intervalId = null;
+    }
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.scheduleReconnect();
+  }
 
   const subscriptionKey = subscriptions.join(",");
 

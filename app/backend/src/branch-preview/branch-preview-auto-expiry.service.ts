@@ -24,6 +24,7 @@ import {
   PreviewCleanupResourceKind,
   verifyPreviewOwnership,
 } from './branch-preview-cleanup.policy';
+import { DistributedCronLock } from '../common/locks';
 
 @Injectable()
 export class BranchPreviewAutoExpiryService {
@@ -42,6 +43,7 @@ export class BranchPreviewAutoExpiryService {
     name: 'branch-preview-auto-expiry',
     timeZone: 'UTC',
   })
+  @DistributedCronLock({ windowMs: 3600000 })
   async handleCron(): Promise<void> {
     const runId = uuidv4();
     try {
@@ -121,6 +123,7 @@ export class BranchPreviewAutoExpiryService {
     name: 'branch-preview-stale-cleanup',
     timeZone: 'UTC',
   })
+  @DistributedCronLock({ windowMs: 21600000 })
   async handleCleanupCron(): Promise<void> {
     const runId = uuidv4();
     try {

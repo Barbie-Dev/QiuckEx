@@ -5,6 +5,7 @@ import { Filter } from "lucide-react";
 
 import { getQuickexApiBase } from "@/lib/api";
 import { useAdminAuth } from "@/hooks/useAdminAuth";
+import { adminFetch } from "@/lib/admin-api";
 
 type AuditLog = {
   id: string;
@@ -39,6 +40,9 @@ export function AuditLogs() {
         if (handleAdminResponse(response)) {
           return;
         }
+        const response = await adminFetch(`${apiBase}/admin/audit`, {
+          cache: "no-store",
+        });
         if (!response.ok) {
           throw new Error(`Audit fetch failed (${response.status})`);
         }
